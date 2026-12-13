@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Akaki Adventist School — Requirements Interview</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="app-header">
+        <div class="header-titles">
+          <h1>Akaki Adventist School</h1>
+          <p class="subtitle">Principal Requirements Interview</p>
+        </div>
+        <button
+          id="new-interview-btn"
+          class="btn btn-secondary btn-compact"
+          type="button"
+          hidden
+        >
+          New interview
+        </button>
+      </header>
+
+      <div
+        id="confirm-reset-bar"
+        class="confirm-bar"
+        role="region"
+        aria-label="Confirm clearing interview"
+        hidden
+      >
+        <p class="confirm-text">
+          Clear this interview from your browser and start over?
+        </p>
+        <div class="confirm-actions">
+          <button id="confirm-reset-cancel" class="btn btn-secondary btn-compact" type="button">
+            Keep chat
+          </button>
+          <button id="confirm-reset-yes" class="btn btn-danger btn-compact" type="button">
+            Clear &amp; restart
+          </button>
+        </div>
+      </div>
+
+      <main class="chat-main">
+        <section id="welcome-view" class="welcome-view" aria-label="Start interview">
+          <div class="welcome-card">
+            <span class="welcome-badge">Version 1</span>
+            <h2>School Management System Interview</h2>
+            <p>
+              This guided interview collects real examples, documents, and daily
+              workflow details for Akaki Adventist School.
+            </p>
+            <ul class="welcome-points">
+              <li>Works in <strong>English</strong> or <strong>Amharic</strong> (አማርኛ)</li>
+              <li>Your conversation stays saved in this browser if you refresh</li>
+              <li>You can stop anytime and continue later</li>
+            </ul>
+            <button id="start-btn" class="btn btn-primary btn-large" type="button">
+              Start interview
+            </button>
+          </div>
+        </section>
+
+        <div
+          id="messages-list"
+          class="messages-list"
+          role="log"
+          aria-live="polite"
+          aria-label="Interview conversation"
+          hidden
+        ></div>
+      </main>
+
+      <div id="error-banner" class="error-banner" role="alert" hidden>
+        <div class="error-body">
+          <strong class="error-title">Could not reach the AI interviewer</strong>
+          <p id="error-message" class="error-message"></p>
+        </div>
+        <div class="error-actions">
+          <button id="retry-btn" class="btn btn-primary btn-compact" type="button">
+            Retry
+          </button>
+          <button
+            id="dismiss-error-btn"
+            class="btn btn-ghost btn-compact"
+            type="button"
+            aria-label="Dismiss error"
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+
+      <form id="chat-form" class="composer" hidden>
+        <label class="sr-only" for="message-input">Your reply</label>
+        <div class="composer-row">
+          <textarea
+            id="message-input"
+            class="composer-input"
+            rows="1"
+            placeholder="Type your answer..."
+            autocomplete="off"
+          ></textarea>
+          <button id="send-btn" class="btn btn-primary send-btn" type="submit">
+            Send
+          </button>
+        </div>
+        <p id="composer-hint" class="composer-hint">
+          Press Enter to send, Shift+Enter for a new line
+        </p>
+      </form>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
