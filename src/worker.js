@@ -4,6 +4,7 @@ const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models
 const REQUEST_TIMEOUT_MS = 45000;
 const MAX_MESSAGES = 200;
 const MAX_REGULAR_CHOICES = 3;
+const MAX_ID_LENGTH = 128;
 
 const STRUCTURED_OUTPUT_INSTRUCTIONS = `RESPONSE FORMAT (JSON)
 You must always reply with a JSON object matching the schema:
@@ -147,10 +148,9 @@ function parseStructuredGeminiReply(rawText) {
 }
 
 /**
- * Validate incoming client messages and convert them into Gemini `contents` turns.
- * Ensures the sequence always starts with a `user` turn and merges adjacent same-role turns.
+ * Normalize and validate incoming client messages, preserving clientMsgId, saved flag, and timestamp.
  */
-function buildGeminiContents(rawMessages) {
+function normalizeIncomingMessages(rawMessages) {
   if (!Array.isArray(rawMessages)) {
     return { error: "Request body must include a messages array." };
   }
@@ -159,9 +159,11 @@ function buildGeminiContents(rawMessages) {
     return { error: `Conversation exceeds the ${MAX_MESSAGES}-message limit.` };
   }
 
-  const contents = [];
+  const normalized = [];
+  const fallbackTime = new Date().toISOString();
 
-  for (const item of rawMessages) {
+  for (let index = 0; index < rawMessages.length; index++) {
+    const item = rawMessages[index];
     if (!item || typeof item !== "object") {
       return { error: "Each message must be an object." };
     }
@@ -177,19 +179,51 @@ function buildGeminiContents(rawMessages) {
       return { error: "Messages cannot be empty." };
     }
 
+    const rawId =
+      typeof item.clientMsgId === "string" ? item.clientMsgId.trim() : "";
+    const clientMsgId =
+      rawId && rawId.length <= MAX_ID_LENGTH ? rawId : `msg-${index}`;
+
+    const rawTime =
+      typeof item.createdAt === "string" ? item.createdAt.trim() : "";
+    const createdAt = rawTime && !Number.isNaN(Date.parse(rawTime))
+      ? rawTime
+      : fallbackTime;
+
+    normalized.push({
+      role,
+      text,
+      choices: role === "model" ? sanitizeChoices(item.choices) : [],
+      clientMsgId,
+      saved: item.saved === true,
+      createdAt,
+    });
+  }
+
+  return { messages: normalized };
+}
+
+/**
+ * Build Gemini `contents` turns from normalized messages.
+ * Ensures the sequence always starts with a `user` turn and merges adjacent same-role turns.
+ */
+function buildGeminiContents(messages) {
+  const contents = [];
+
+  for (const item of messages) {
     const partText =
-      role === "model"
+      item.role === "model"
         ? JSON.stringify({
-            message: text,
-            choices: sanitizeChoices(item.choices),
+            message: item.text,
+            choices: item.choices,
           })
-        : text;
+        : item.text;
 
     const last = contents[contents.length - 1];
-    if (last && last.role === role) {
+    if (last && last.role === item.role) {
       last.parts.push({ text: partText });
     } else {
-      contents.push({ role, parts: [{ text: partText }] });
+      contents.push({ role: item.role, parts: [{ text: partText }] });
     }
   }
 
@@ -201,7 +235,40 @@ function buildGeminiContents(rawMessages) {
     });
   }
 
-  return { contents };
+  return contents;
+}
+
+/**
+ * Ensure the interview row exists and insert any unsaved messages atomically without duplicates.
+ */
+async function saveMessagesToD1(db, interviewId, messagesToSave) {
+  if (messagesToSave.length === 0) {
+    return [];
+  }
+
+  const interviewCreatedAt = messagesToSave[0].createdAt || new Date().toISOString();
+  const statements = [
+    db
+      .prepare("INSERT OR IGNORE INTO interviews (id, created_at) VALUES (?, ?)")
+      .bind(interviewId, interviewCreatedAt),
+    ...messagesToSave.map((msg) =>
+      db
+        .prepare(
+          "INSERT INTO messages (interview_id, client_msg_id, role, text, choices_json, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(interview_id, client_msg_id) DO NOTHING",
+        )
+        .bind(
+          interviewId,
+          msg.clientMsgId,
+          msg.role,
+          msg.text,
+          JSON.stringify(msg.choices),
+          msg.createdAt,
+        ),
+    ),
+  ];
+
+  await db.batch(statements);
+  return messagesToSave.map((msg) => msg.clientMsgId);
 }
 
 /**
@@ -248,6 +315,71 @@ async function handleChatRequest(request, env) {
     );
   }
 
+  if (!env.DB) {
+    return jsonResponse(
+      {
+        error: "D1 database binding (DB) is missing in wrangler.jsonc.",
+        savedMessageIds: [],
+      },
+      500,
+    );
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(
+      { error: "Invalid JSON request body.", savedMessageIds: [] },
+      400,
+    );
+  }
+
+  const interviewId =
+    typeof body?.interviewId === "string" ? body.interviewId.trim() : "";
+  if (!interviewId || interviewId.length > MAX_ID_LENGTH) {
+    return jsonResponse(
+      { error: "Request body must include a valid interviewId.", savedMessageIds: [] },
+      400,
+    );
+  }
+
+  const { messages, error: validationError } = normalizeIncomingMessages(
+    body?.messages,
+  );
+  if (validationError) {
+    return jsonResponse(
+      { error: validationError, savedMessageIds: [] },
+      400,
+    );
+  }
+
+  // Save any unsaved messages (e.g., new user answer or legacy browser backfill) before calling Gemini.
+  const unsavedMessages = messages.filter((msg) => !msg.saved);
+  let savedMessageIds = [];
+  if (unsavedMessages.length > 0) {
+    try {
+      savedMessageIds = await saveMessagesToD1(
+        env.DB,
+        interviewId,
+        unsavedMessages,
+      );
+    } catch {
+      return jsonResponse(
+        {
+          error:
+            "Could not save your message to the local D1 database. Your message was kept—please try again.",
+          savedMessageIds: [],
+        },
+        500,
+      );
+    }
+  }
+
+  if (body?.saveOnly === true) {
+    return jsonResponse({ savedMessageIds });
+  }
+
   const apiKey =
     typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
   if (!apiKey || apiKey === "your_gemini_api_key_here") {
@@ -255,6 +387,7 @@ async function handleChatRequest(request, env) {
       {
         error:
           "GEMINI_API_KEY is missing. Add your key to .dev.vars and restart the local server.",
+        savedMessageIds,
       },
       500,
     );
@@ -264,24 +397,15 @@ async function handleChatRequest(request, env) {
     typeof env.GEMINI_MODEL === "string" ? env.GEMINI_MODEL.trim() : "";
   if (!model) {
     return jsonResponse(
-      { error: "GEMINI_MODEL is not configured in wrangler.jsonc." },
+      {
+        error: "GEMINI_MODEL is not configured in wrangler.jsonc.",
+        savedMessageIds,
+      },
       500,
     );
   }
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return jsonResponse({ error: "Invalid JSON request body." }, 400);
-  }
-
-  const { contents, error: validationError } = buildGeminiContents(
-    body?.messages,
-  );
-  if (validationError) {
-    return jsonResponse({ error: validationError }, 400);
-  }
+  const contents = buildGeminiContents(messages);
 
   const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
   const controller = new AbortController();
@@ -317,6 +441,7 @@ async function handleChatRequest(request, env) {
         error: isTimeout
           ? "The Gemini AI request timed out. Please try again."
           : "Could not reach the Gemini AI service. Check your internet connection and try again.",
+        savedMessageIds,
       },
       isTimeout ? 504 : 502,
     );
@@ -336,7 +461,10 @@ async function handleChatRequest(request, env) {
       ? geminiResponse.status
       : 502;
     return jsonResponse(
-      { error: formatGeminiHttpError(geminiResponse.status, data, model) },
+      {
+        error: formatGeminiHttpError(geminiResponse.status, data, model),
+        savedMessageIds,
+      },
       status,
     );
   }
@@ -346,6 +474,7 @@ async function handleChatRequest(request, env) {
     return jsonResponse(
       {
         error: `The message was blocked by Gemini safety filters (${blockReason}).`,
+        savedMessageIds,
       },
       422,
     );
@@ -366,6 +495,7 @@ async function handleChatRequest(request, env) {
     return jsonResponse(
       {
         error: `Gemini returned an empty reply (${finishReason}). Please try again.`,
+        savedMessageIds,
       },
       502,
     );
@@ -373,12 +503,49 @@ async function handleChatRequest(request, env) {
 
   const structured = parseStructuredGeminiReply(rawReply);
   if (structured.error) {
-    return jsonResponse({ error: structured.error }, 502);
+    return jsonResponse(
+      { error: structured.error, savedMessageIds },
+      502,
+    );
+  }
+
+  const modelMsgId = crypto.randomUUID();
+  const modelCreatedAt = new Date().toISOString();
+
+  try {
+    await saveMessagesToD1(env.DB, interviewId, [
+      {
+        clientMsgId: modelMsgId,
+        role: "model",
+        text: structured.reply,
+        choices: structured.choices,
+        createdAt: modelCreatedAt,
+      },
+    ]);
+  } catch {
+    return jsonResponse(
+      {
+        error:
+          "The AI replied, but saving the reply to the local D1 database failed. Tap Retry to save it.",
+        savedMessageIds,
+        unsavedReply: {
+          clientMsgId: modelMsgId,
+          role: "model",
+          text: structured.reply,
+          choices: structured.choices,
+          createdAt: modelCreatedAt,
+        },
+      },
+      500,
+    );
   }
 
   return jsonResponse({
     reply: structured.reply,
     choices: structured.choices,
+    modelMessageId: modelMsgId,
+    modelCreatedAt,
+    savedMessageIds: [...savedMessageIds, modelMsgId],
   });
 }
 

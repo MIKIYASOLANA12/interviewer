@@ -4,8 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "db:migrate": "wrangler d1 migrations apply akaki-interviewer-db --local --force",
+    "predev": "npm run db:migrate",
     "dev": "wrangler dev",
-    "start": "wrangler dev"
+    "prestart": "npm run db:migrate",
+    "start": "wrangler dev",
+    "export": "node scripts/export-interview.mjs",
+    "export:list": "node scripts/export-interview.mjs --list",
+    "export:latest": "node scripts/export-interview.mjs --latest"
   },
   "devDependencies": {
     "wrangler": "^4.173.1"

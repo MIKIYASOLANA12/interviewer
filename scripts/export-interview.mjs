@@ -1,0 +1,204 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const WRANGLER_BIN = path.join(REPO_ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
+const DB_NAME = "akaki-interviewer-db";
+const DEFAULT_EXPORT_DIR = path.join(REPO_ROOT, "exports");
+
+function printUsage() {
+  console.log(`Usage:
+  npm run export:list
+  npm run export:latest
+  npm run export -- <interview-id>
+  node scripts/export-interview.mjs <interview-id> --out path/to/file.txt`);
+}
+
+function escapeSqlString(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+function queryLocalD1(sql) {
+  if (!fs.existsSync(WRANGLER_BIN)) {
+    throw new Error("Local wrangler binary not found. Run npm install first.");
+  }
+
+  const stdout = execFileSync(
+    process.execPath,
+    [WRANGLER_BIN, "d1", "execute", DB_NAME, "--local", "--json", "--command", sql],
+    {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  // Wrangler may emit notices before or after JSON; locate the outer JSON array/object safely.
+  const jsonStart = stdout.indexOf("[");
+  const jsonEnd = stdout.lastIndexOf("]");
+  if (jsonStart === -1 || jsonEnd === -1 || jsonEnd < jsonStart) {
+    throw new Error(`Unexpected output from wrangler d1 execute:\n${stdout}`);
+  }
+
+  const parsed = JSON.parse(stdout.slice(jsonStart, jsonEnd + 1));
+  const firstResult = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (!firstResult?.success) {
+    throw new Error("Local D1 query did not succeed.");
+  }
+
+  return Array.isArray(firstResult.results) ? firstResult.results : [];
+}
+
+function listInterviews() {
+  const rows = queryLocalD1(`
+    SELECT
+      i.id AS id,
+      i.created_at AS started_at,
+      COUNT(m.id) AS message_count,
+      MAX(m.created_at) AS last_message_at
+    FROM interviews i
+    LEFT JOIN messages m ON m.interview_id = i.id
+    GROUP BY i.id, i.created_at
+    ORDER BY COALESCE(MAX(m.created_at), i.created_at) DESC;
+  `);
+
+  if (rows.length === 0) {
+    console.log("No saved interviews found in local D1.");
+    return;
+  }
+
+  console.log(`Saved interviews (${rows.length}):\n`);
+  for (const row of rows) {
+    console.log(`- ID: ${row.id}`);
+    console.log(`  Started:  ${row.started_at}`);
+    console.log(`  Updated:  ${row.last_message_at || row.started_at}`);
+    console.log(`  Messages: ${row.message_count}`);
+  }
+}
+
+function findLatestInterviewId() {
+  const rows = queryLocalD1(`
+    SELECT i.id AS id
+    FROM interviews i
+    LEFT JOIN messages m ON m.interview_id = i.id
+    GROUP BY i.id, i.created_at
+    ORDER BY COALESCE(MAX(m.created_at), i.created_at) DESC
+    LIMIT 1;
+  `);
+
+  if (rows.length === 0) {
+    throw new Error("No saved interviews found in local D1.");
+  }
+
+  return rows[0].id;
+}
+
+function exportInterview(interviewId, customOutPath) {
+  const safeSqlId = escapeSqlString(interviewId);
+  const interviews = queryLocalD1(
+    `SELECT id, created_at FROM interviews WHERE id = ${safeSqlId} LIMIT 1;`,
+  );
+
+  if (interviews.length === 0) {
+    throw new Error(`Interview "${interviewId}" was not found in local D1.`);
+  }
+
+  const messages = queryLocalD1(`
+    SELECT role, text, created_at
+    FROM messages
+    WHERE interview_id = ${safeSqlId}
+    ORDER BY id ASC;
+  `);
+
+  const interview = interviews[0];
+  const lines = [
+    "Akaki Adventist School — Requirements Interview",
+    `Interview ID: ${interview.id}`,
+    `Started: ${interview.created_at}`,
+    `Exported: ${new Date().toISOString()}`,
+    `Messages: ${messages.length}`,
+    "============================================================",
+    "",
+  ];
+
+  for (const msg of messages) {
+    const speaker = msg.role === "user" ? "Principal" : "Interviewer";
+    const normalizedText = String(msg.text ?? "").replace(/\r?\n/g, "\r\n");
+    lines.push(`[${msg.created_at}] ${speaker}:`);
+    lines.push(normalizedText);
+    lines.push("");
+  }
+
+  const safeFilename = `${interview.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.txt`;
+  const outPath = customOutPath
+    ? path.resolve(process.cwd(), customOutPath)
+    : path.join(DEFAULT_EXPORT_DIR, `interview-${safeFilename}`);
+
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+
+  // Prepend UTF-8 BOM (\uFEFF) and use CRLF so Windows Notepad and PowerShell display Amharic properly.
+  const fileContent = `\uFEFF${lines.join("\r\n")}`;
+  fs.writeFileSync(outPath, fileContent, "utf8");
+
+  console.log(`Exported ${messages.length} message(s) to: ${outPath}`);
+}
+
+function parseArgs(argv) {
+  const args = { list: false, latest: false, interviewId: "", out: "", help: false };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--list" || arg === "-l") {
+      args.list = true;
+    } else if (arg === "--latest") {
+      args.latest = true;
+    } else if (arg === "--help" || arg === "-h") {
+      args.help = true;
+    } else if (arg === "--out" || arg === "-o") {
+      i += 1;
+      if (!argv[i]) {
+        throw new Error("--out requires a file path.");
+      }
+      args.out = argv[i];
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else if (!args.interviewId && arg === "list") {
+      args.list = true;
+    } else if (!args.interviewId && arg === "latest") {
+      args.latest = true;
+    } else if (!args.interviewId) {
+      args.interviewId = arg;
+    } else {
+      throw new Error(`Unexpected extra argument: ${arg}`);
+    }
+  }
+
+  return args;
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+
+  if (args.help || (!args.list && !args.latest && !args.interviewId)) {
+    printUsage();
+    process.exit(args.help ? 0 : 1);
+  }
+
+  if (args.list) {
+    listInterviews();
+    return;
+  }
+
+  const targetId = args.latest ? findLatestInterviewId() : args.interviewId;
+  exportInterview(targetId, args.out);
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(`Export failed: ${err?.message || err}`);
+  process.exit(1);
+}

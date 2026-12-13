@@ -1,4 +1,5 @@
 const STORAGE_MESSAGES_KEY = "akaki_interview_messages_v1";
+const STORAGE_INTERVIEW_ID_KEY = "akaki_interview_id_v1";
 const STORAGE_DRAFT_KEY = "akaki_interview_draft_v1";
 const MAX_REGULAR_CHOICES = 3;
 
@@ -19,9 +20,113 @@ const elements = {
   dismissErrorBtn: document.getElementById("dismiss-error-btn"),
 };
 
+function generateId() {
+  if (typeof window.crypto?.randomUUID === "function") {
+    return window.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof window.crypto?.getRandomValues === "function") {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function saveInterviewId(interviewId) {
+  try {
+    window.localStorage.setItem(STORAGE_INTERVIEW_ID_KEY, interviewId);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+/**
+ * Load active interviewId + messages from localStorage without calling the AI.
+ * If a legacy chat exists without an interviewId, mint one so all its messages can be saved to D1.
+ */
+function loadInitialSession() {
+  let messages = [];
+  let needsPersistMessages = false;
+
+  try {
+    const raw = window.localStorage.getItem(STORAGE_MESSAGES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const now = new Date().toISOString();
+        messages = parsed
+          .filter(
+            (item) =>
+              item &&
+              typeof item === "object" &&
+              (item.role === "user" || item.role === "model") &&
+              typeof item.text === "string" &&
+              item.text.trim().length > 0,
+          )
+          .map((item) => {
+            const hasClientId =
+              typeof item.clientMsgId === "string" &&
+              item.clientMsgId.trim().length > 0;
+            if (!hasClientId) {
+              needsPersistMessages = true;
+            }
+            return {
+              role: item.role,
+              text: item.text.trim(),
+              choices:
+                item.role === "model" ? normalizeChoices(item.choices) : undefined,
+              clientMsgId: hasClientId ? item.clientMsgId.trim() : generateId(),
+              saved: item.saved === true,
+              createdAt:
+                typeof item.createdAt === "string" &&
+                !Number.isNaN(Date.parse(item.createdAt))
+                  ? item.createdAt
+                  : now,
+            };
+          });
+      }
+    }
+  } catch {
+    messages = [];
+  }
+
+  let storedId = "";
+  try {
+    storedId = (window.localStorage.getItem(STORAGE_INTERVIEW_ID_KEY) || "").trim();
+  } catch {
+    storedId = "";
+  }
+
+  const hadMissingInterviewId = !storedId;
+  const interviewId = storedId || generateId();
+
+  if (hadMissingInterviewId) {
+    saveInterviewId(interviewId);
+  }
+  if (needsPersistMessages && messages.length > 0) {
+    saveMessages(messages);
+  }
+
+  return {
+    interviewId,
+    messages,
+    needsLegacyBackfill:
+      messages.length > 0 &&
+      (hadMissingInterviewId || messages.some((msg) => !msg.saved && msg.role === "model")),
+  };
+}
+
+const initialSession = loadInitialSession();
+
 const state = {
-  messages: loadStoredMessages(),
+  interviewId: initialSession.interviewId,
+  messages: initialSession.messages,
+  needsLegacyBackfill: initialSession.needsLegacyBackfill,
   isLoading: false,
+  isWaitingForAi: false,
   lastError: null,
 };
 
@@ -70,40 +175,7 @@ function normalizeChoices(rawChoices) {
   return otherChoice ? [...regular, otherChoice] : regular;
 }
 
-/**
- * Safely read persisted chat messages from localStorage without making any AI call.
- */
-function loadStoredMessages() {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_MESSAGES_KEY);
-    if (!raw) {
-      return [];
-    }
-
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .filter(
-        (item) =>
-          item &&
-          typeof item === "object" &&
-          (item.role === "user" || item.role === "model") &&
-          typeof item.text === "string" &&
-          item.text.trim().length > 0,
-      )
-      .map((item) => ({
-        role: item.role,
-        text: item.text.trim(),
-        choices:
-          item.role === "model" ? normalizeChoices(item.choices) : undefined,
-      }));
-  } catch {
-    return [];
-  }
-}
+// normalizeChoices helper stays below; loadInitialSession already loaded state.
 
 function saveMessages(messages) {
   try {
@@ -366,7 +438,7 @@ function render() {
       createMessageElement(message, { showChoices: isLatestModelTurn }),
     );
   });
-  if (state.isLoading) {
+  if (state.isLoading && state.isWaitingForAi) {
     elements.messagesList.appendChild(createTypingIndicator());
   }
 
@@ -389,11 +461,29 @@ function render() {
   }
 }
 
+function markMessagesSaved(savedIds) {
+  if (!Array.isArray(savedIds) || savedIds.length === 0) {
+    return;
+  }
+  const savedSet = new Set(savedIds);
+  let changed = false;
+  for (const msg of state.messages) {
+    if (savedSet.has(msg.clientMsgId) && !msg.saved) {
+      msg.saved = true;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveMessages(state.messages);
+  }
+}
+
 /**
- * Call the Worker /api/chat endpoint and append the AI reply to state + localStorage.
+ * Call POST /api/chat to persist unsaved messages in D1 and (unless saveOnly) fetch the AI reply.
  */
-async function requestAssistantReply() {
+async function requestAssistantReply({ saveOnly = false } = {}) {
   state.isLoading = true;
+  state.isWaitingForAi = !saveOnly;
   state.lastError = null;
   elements.confirmResetBar.hidden = true;
   render();
@@ -402,7 +492,11 @@ async function requestAssistantReply() {
     const response = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: state.messages }),
+      body: JSON.stringify({
+        interviewId: state.interviewId,
+        messages: state.messages,
+        saveOnly,
+      }),
     });
 
     let data = null;
@@ -410,6 +504,30 @@ async function requestAssistantReply() {
       data = await response.json();
     } catch {
       data = null;
+    }
+
+    markMessagesSaved(data?.savedMessageIds);
+
+    if (
+      !response.ok &&
+      data?.unsavedReply &&
+      typeof data.unsavedReply.text === "string" &&
+      data.unsavedReply.text.trim()
+    ) {
+      const alreadyPresent = state.messages.some(
+        (msg) => msg.clientMsgId === data.unsavedReply.clientMsgId,
+      );
+      if (!alreadyPresent) {
+        state.messages.push({
+          role: "model",
+          text: data.unsavedReply.text.trim(),
+          choices: normalizeChoices(data.unsavedReply.choices),
+          clientMsgId: data.unsavedReply.clientMsgId || generateId(),
+          createdAt: data.unsavedReply.createdAt || new Date().toISOString(),
+          saved: false,
+        });
+        saveMessages(state.messages);
+      }
     }
 
     if (!response.ok) {
@@ -420,6 +538,10 @@ async function requestAssistantReply() {
       throw new Error(serverMessage);
     }
 
+    if (saveOnly) {
+      return;
+    }
+
     const reply =
       typeof data?.reply === "string" ? data.reply.trim() : "";
     if (!reply) {
@@ -427,16 +549,24 @@ async function requestAssistantReply() {
     }
 
     const choices = normalizeChoices(data?.choices);
-    state.messages.push({ role: "model", text: reply, choices });
+    state.messages.push({
+      role: "model",
+      text: reply,
+      choices,
+      clientMsgId: data?.modelMessageId || generateId(),
+      createdAt: data?.modelCreatedAt || new Date().toISOString(),
+      saved: true,
+    });
     saveMessages(state.messages);
   } catch (err) {
     const isNetworkError =
       err instanceof TypeError && /fetch|network/i.test(err.message);
     state.lastError = isNetworkError
       ? "Cannot reach the local server. Make sure wrangler dev is running and try again."
-      : err?.message || "Something went wrong while calling the AI interviewer.";
+      : err?.message || "Something went wrong while contacting the server.";
   } finally {
     state.isLoading = false;
+    state.isWaitingForAi = false;
     render();
   }
 }
@@ -445,7 +575,7 @@ async function handleStartInterview() {
   if (state.isLoading || state.messages.length > 0) {
     return;
   }
-  await requestAssistantReply();
+  await requestAssistantReply({ saveOnly: false });
 }
 
 async function submitUserAnswer(rawText, { clearComposer = false } = {}) {
@@ -458,7 +588,13 @@ async function submitUserAnswer(rawText, { clearComposer = false } = {}) {
     return;
   }
 
-  state.messages.push({ role: "user", text });
+  state.messages.push({
+    role: "user",
+    text,
+    clientMsgId: generateId(),
+    createdAt: new Date().toISOString(),
+    saved: false,
+  });
   saveMessages(state.messages);
 
   if (clearComposer) {
@@ -467,7 +603,7 @@ async function submitUserAnswer(rawText, { clearComposer = false } = {}) {
     resizeTextarea();
   }
 
-  await requestAssistantReply();
+  await requestAssistantReply({ saveOnly: false });
 }
 
 async function handleSendMessage(event) {
@@ -479,7 +615,10 @@ function handleRetry() {
   if (state.isLoading) {
     return;
   }
-  requestAssistantReply();
+  const lastMessage = state.messages[state.messages.length - 1];
+  const needsSaveOnly =
+    Boolean(lastMessage && lastMessage.role === "model" && !lastMessage.saved);
+  requestAssistantReply({ saveOnly: needsSaveOnly });
 }
 
 function openResetConfirmation() {
@@ -498,7 +637,10 @@ function confirmResetInterview() {
   if (state.isLoading) {
     return;
   }
+  state.interviewId = generateId();
+  saveInterviewId(state.interviewId);
   state.messages = [];
+  state.needsLegacyBackfill = false;
   state.lastError = null;
   saveMessages([]);
   elements.messageInput.value = "";
@@ -508,17 +650,9 @@ function confirmResetInterview() {
   render();
 }
 
-function init() {
+async function init() {
   elements.messageInput.value = loadDraft();
   resizeTextarea();
-
-  // If the user refreshed after a failed send (last saved turn is from user),
-  // prompt them with a retry notice without calling the AI automatically on load.
-  const lastMessage = state.messages[state.messages.length - 1];
-  if (lastMessage && lastMessage.role === "user") {
-    state.lastError =
-      "Your last answer did not receive an AI reply yet. Tap Retry to ask again.";
-  }
 
   elements.startBtn.addEventListener("click", handleStartInterview);
   elements.chatForm.addEventListener("submit", handleSendMessage);
@@ -563,6 +697,23 @@ function init() {
   });
 
   render();
+
+  // If a chat already existed in localStorage without an interviewId (or had an unsaved model reply),
+  // persist those messages to D1 right away without calling the AI.
+  if (state.needsLegacyBackfill) {
+    await requestAssistantReply({ saveOnly: true });
+    state.needsLegacyBackfill = false;
+  }
+
+  // If the last saved turn is still from the user (e.g. refreshed after an error),
+  // prompt to retry without auto-calling the AI on page load.
+  const lastMessage = state.messages[state.messages.length - 1];
+  if (lastMessage && lastMessage.role === "user" && !state.lastError) {
+    state.lastError = lastMessage.saved
+      ? "Your last answer did not receive an AI reply yet. Tap Retry to ask again."
+      : "Your last answer has not been saved to the database yet. Tap Retry to save and send it.";
+    render();
+  }
 }
 
 init();

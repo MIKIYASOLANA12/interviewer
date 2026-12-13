@@ -3,5 +3,6 @@
 !.dev.vars.example
 node_modules/
 .wrangler/
+exports/
 npm-debug.log*
 .DS_Store
