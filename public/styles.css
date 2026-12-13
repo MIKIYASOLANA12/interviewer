@@ -340,17 +340,73 @@ body {
 
 .message-bubble p + p,
 .message-bubble ul + p,
-.message-bubble p + ul {
+.message-bubble ol + p,
+.message-bubble p + ul,
+.message-bubble p + ol,
+.message-bubble ul + ol,
+.message-bubble ol + ul {
   margin-top: 8px;
 }
 
-.message-bubble ul {
+.message-bubble ul,
+.message-bubble ol {
   margin: 6px 0 0;
-  padding-left: 20px;
+  padding-left: 22px;
 }
 
 .message-bubble li + li {
   margin-top: 4px;
+}
+
+.choices-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.choice-btn {
+  min-height: 44px;
+  padding: 10px 16px;
+  border: 1.5px solid var(--primary);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--primary);
+  font-family: inherit;
+  font-size: 0.94rem;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, border-color 0.15s ease,
+    transform 0.1s ease;
+}
+
+.choice-btn:hover:not(:disabled),
+.choice-btn:focus-visible:not(:disabled) {
+  background: #e8eff8;
+}
+
+.choice-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.choice-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.choice-btn-other {
+  border-style: dashed;
+  border-color: var(--text-muted);
+  color: var(--text);
+}
+
+.choice-btn-other:hover:not(:disabled),
+.choice-btn-other:focus-visible:not(:disabled) {
+  background: var(--bg);
+  border-color: var(--text);
 }
 
 .typing-bubble {
@@ -465,6 +521,11 @@ body {
 .composer-input:focus {
   outline: 2px solid var(--primary);
   outline-offset: -1px;
+  background: var(--surface);
+}
+
+.composer-input.highlight-focus {
+  box-shadow: 0 0 0 3px rgba(29, 78, 137, 0.22);
   background: var(--surface);
 }
 

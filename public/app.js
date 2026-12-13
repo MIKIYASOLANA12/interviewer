@@ -1,5 +1,6 @@
 const STORAGE_MESSAGES_KEY = "akaki_interview_messages_v1";
 const STORAGE_DRAFT_KEY = "akaki_interview_draft_v1";
+const MAX_REGULAR_CHOICES = 3;
 
 const elements = {
   welcomeView: document.getElementById("welcome-view"),
@@ -25,6 +26,51 @@ const state = {
 };
 
 /**
+ * Normalize a message's choice list cleanly (returns [] for old chats without choices).
+ */
+function normalizeChoices(rawChoices) {
+  if (!Array.isArray(rawChoices)) {
+    return [];
+  }
+
+  const regular = [];
+  let otherChoice = null;
+  const seen = new Set();
+
+  for (const item of rawChoices) {
+    let text = "";
+    let isOther = false;
+
+    if (typeof item === "string") {
+      text = item.trim();
+    } else if (item && typeof item === "object" && typeof item.text === "string") {
+      text = item.text.trim();
+      isOther = Boolean(item.isOther);
+    }
+
+    if (!text) {
+      continue;
+    }
+
+    const dedupeKey = text.toLowerCase();
+    if (seen.has(dedupeKey)) {
+      continue;
+    }
+    seen.add(dedupeKey);
+
+    if (isOther) {
+      if (!otherChoice) {
+        otherChoice = { text, isOther: true };
+      }
+    } else if (regular.length < MAX_REGULAR_CHOICES) {
+      regular.push({ text, isOther: false });
+    }
+  }
+
+  return otherChoice ? [...regular, otherChoice] : regular;
+}
+
+/**
  * Safely read persisted chat messages from localStorage without making any AI call.
  */
 function loadStoredMessages() {
@@ -39,14 +85,21 @@ function loadStoredMessages() {
       return [];
     }
 
-    return parsed.filter(
-      (item) =>
-        item &&
-        typeof item === "object" &&
-        (item.role === "user" || item.role === "model") &&
-        typeof item.text === "string" &&
-        item.text.trim().length > 0,
-    );
+    return parsed
+      .filter(
+        (item) =>
+          item &&
+          typeof item === "object" &&
+          (item.role === "user" || item.role === "model") &&
+          typeof item.text === "string" &&
+          item.text.trim().length > 0,
+      )
+      .map((item) => ({
+        role: item.role,
+        text: item.text.trim(),
+        choices:
+          item.role === "model" ? normalizeChoices(item.choices) : undefined,
+      }));
   } catch {
     return [];
   }
@@ -110,11 +163,12 @@ function appendFormattedInline(parent, text) {
 }
 
 /**
- * Render multi-paragraph and bullet-list text safely into a message bubble.
+ * Render multi-paragraph, bullet-list, and numbered-list text safely into a bubble.
  */
 function renderMessageContent(container, text) {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   let activeList = null;
+  let activeListTag = null;
   let paragraphLines = [];
 
   const flushParagraph = () => {
@@ -136,7 +190,26 @@ function renderMessageContent(container, text) {
     if (activeList) {
       container.appendChild(activeList);
       activeList = null;
+      activeListTag = null;
     }
+  };
+
+  const appendListItem = (tag, content, itemNumber = null) => {
+    flushParagraph();
+    if (!activeList || activeListTag !== tag) {
+      flushList();
+      activeList = document.createElement(tag);
+      activeListTag = tag;
+      if (tag === "ol" && itemNumber !== null && itemNumber !== 1) {
+        activeList.start = itemNumber;
+      }
+    }
+    const li = document.createElement("li");
+    if (tag === "ol" && itemNumber !== null) {
+      li.value = itemNumber;
+    }
+    appendFormattedInline(li, content);
+    activeList.appendChild(li);
   };
 
   for (const rawLine of lines) {
@@ -150,13 +223,13 @@ function renderMessageContent(container, text) {
 
     const bulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
     if (bulletMatch) {
-      flushParagraph();
-      if (!activeList) {
-        activeList = document.createElement("ul");
-      }
-      const li = document.createElement("li");
-      appendFormattedInline(li, bulletMatch[1]);
-      activeList.appendChild(li);
+      appendListItem("ul", bulletMatch[1]);
+      continue;
+    }
+
+    const numberedMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
+    if (numberedMatch) {
+      appendListItem("ol", numberedMatch[2], Number(numberedMatch[1]));
       continue;
     }
 
@@ -168,7 +241,50 @@ function renderMessageContent(container, text) {
   flushList();
 }
 
-function createMessageElement(message) {
+function focusComposerForOther() {
+  elements.messageInput.focus();
+  elements.messageInput.classList.remove("highlight-focus");
+  // Trigger reflow so repeated taps replay the focus highlight cleanly.
+  void elements.messageInput.offsetWidth;
+  elements.messageInput.classList.add("highlight-focus");
+  window.setTimeout(() => {
+    elements.messageInput.classList.remove("highlight-focus");
+  }, 900);
+}
+
+function createChoicesGroup(choices) {
+  const group = document.createElement("div");
+  group.className = "choices-group";
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "Suggested answers");
+
+  for (const choice of choices) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = choice.isOther
+      ? "choice-btn choice-btn-other"
+      : "choice-btn";
+    button.textContent = choice.text;
+    button.disabled = state.isLoading;
+
+    button.addEventListener("click", () => {
+      if (state.isLoading) {
+        return;
+      }
+      if (choice.isOther) {
+        focusComposerForOther();
+      } else {
+        submitUserAnswer(choice.text, { clearComposer: false });
+      }
+    });
+
+    group.appendChild(button);
+  }
+
+  return group;
+}
+
+function createMessageElement(message, { showChoices = false } = {}) {
   const row = document.createElement("article");
   row.className = `message-row ${message.role}`;
 
@@ -182,6 +298,11 @@ function createMessageElement(message) {
 
   row.appendChild(sender);
   row.appendChild(bubble);
+
+  if (showChoices && Array.isArray(message.choices) && message.choices.length > 0) {
+    row.appendChild(createChoicesGroup(message.choices));
+  }
+
   return row;
 }
 
@@ -237,9 +358,14 @@ function render() {
   elements.newInterviewBtn.hidden = !hasConversation;
 
   elements.messagesList.replaceChildren();
-  for (const message of state.messages) {
-    elements.messagesList.appendChild(createMessageElement(message));
-  }
+  const lastIndex = state.messages.length - 1;
+  state.messages.forEach((message, index) => {
+    const isLatestModelTurn =
+      index === lastIndex && message.role === "model" && !state.isLoading;
+    elements.messagesList.appendChild(
+      createMessageElement(message, { showChoices: isLatestModelTurn }),
+    );
+  });
   if (state.isLoading) {
     elements.messagesList.appendChild(createTypingIndicator());
   }
@@ -300,7 +426,8 @@ async function requestAssistantReply() {
       throw new Error("The AI interviewer returned an empty response.");
     }
 
-    state.messages.push({ role: "model", text: reply });
+    const choices = normalizeChoices(data?.choices);
+    state.messages.push({ role: "model", text: reply, choices });
     saveMessages(state.messages);
   } catch (err) {
     const isNetworkError =
@@ -321,13 +448,12 @@ async function handleStartInterview() {
   await requestAssistantReply();
 }
 
-async function handleSendMessage(event) {
-  event.preventDefault();
+async function submitUserAnswer(rawText, { clearComposer = false } = {}) {
   if (state.isLoading) {
     return;
   }
 
-  const text = elements.messageInput.value.trim();
+  const text = rawText.trim();
   if (!text) {
     return;
   }
@@ -335,11 +461,18 @@ async function handleSendMessage(event) {
   state.messages.push({ role: "user", text });
   saveMessages(state.messages);
 
-  elements.messageInput.value = "";
-  saveDraft("");
-  resizeTextarea();
+  if (clearComposer) {
+    elements.messageInput.value = "";
+    saveDraft("");
+    resizeTextarea();
+  }
 
   await requestAssistantReply();
+}
+
+async function handleSendMessage(event) {
+  event.preventDefault();
+  await submitUserAnswer(elements.messageInput.value, { clearComposer: true });
 }
 
 function handleRetry() {
