@@ -11,7 +11,10 @@
     "start": "wrangler dev",
     "export": "node scripts/export-interview.mjs",
     "export:list": "node scripts/export-interview.mjs --list",
-    "export:latest": "node scripts/export-interview.mjs --latest"
+    "export:latest": "node scripts/export-interview.mjs --latest",
+    "export:remote": "node scripts/export-interview.mjs --remote",
+    "export:remote:list": "node scripts/export-interview.mjs --remote --list",
+    "export:remote:latest": "node scripts/export-interview.mjs --remote --latest"
   },
   "devDependencies": {
     "wrangler": "^4.173.1"

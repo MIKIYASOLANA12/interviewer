@@ -14,21 +14,25 @@ function printUsage() {
   npm run export:list
   npm run export:latest
   npm run export -- <interview-id>
-  node scripts/export-interview.mjs <interview-id> --out path/to/file.txt`);
+  npm run export:remote:list
+  npm run export:remote:latest
+  npm run export:remote -- <interview-id>
+  node scripts/export-interview.mjs <interview-id> [--remote] [--out path/to/file.txt]`);
 }
 
 function escapeSqlString(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
-function queryLocalD1(sql) {
+function queryD1(sql, { remote = false } = {}) {
   if (!fs.existsSync(WRANGLER_BIN)) {
     throw new Error("Local wrangler binary not found. Run npm install first.");
   }
 
+  const targetFlag = remote ? "--remote" : "--local";
   const stdout = execFileSync(
     process.execPath,
-    [WRANGLER_BIN, "d1", "execute", DB_NAME, "--local", "--json", "--command", sql],
+    [WRANGLER_BIN, "d1", "execute", DB_NAME, targetFlag, "--json", "--command", sql],
     {
       cwd: REPO_ROOT,
       encoding: "utf8",
@@ -46,14 +50,14 @@ function queryLocalD1(sql) {
   const parsed = JSON.parse(stdout.slice(jsonStart, jsonEnd + 1));
   const firstResult = Array.isArray(parsed) ? parsed[0] : parsed;
   if (!firstResult?.success) {
-    throw new Error("Local D1 query did not succeed.");
+    throw new Error(`${remote ? "Remote" : "Local"} D1 query did not succeed.`);
   }
 
   return Array.isArray(firstResult.results) ? firstResult.results : [];
 }
 
-function listInterviews() {
-  const rows = queryLocalD1(`
+function listInterviews(options) {
+  const rows = queryD1(`
     SELECT
       i.id AS id,
       i.created_at AS started_at,
@@ -65,14 +69,15 @@ function listInterviews() {
     LEFT JOIN messages m ON m.interview_id = i.id
     GROUP BY i.id, i.created_at
     ORDER BY COALESCE(MAX(m.created_at), i.created_at) DESC;
-  `);
+  `, options);
 
+  const locationLabel = options.remote ? "remote" : "local";
   if (rows.length === 0) {
-    console.log("No saved interviews found in local D1.");
+    console.log(`No saved interviews found in ${locationLabel} D1.`);
     return;
   }
 
-  console.log(`Saved interviews (${rows.length}):\n`);
+  console.log(`Saved ${locationLabel} interviews (${rows.length}):\n`);
   for (const row of rows) {
     console.log(`- ID: ${row.id}`);
     console.log(`  Started:  ${row.started_at}`);
@@ -83,54 +88,59 @@ function listInterviews() {
   }
 }
 
-function findLatestInterviewId() {
-  const rows = queryLocalD1(`
+function findLatestInterviewId(options) {
+  const rows = queryD1(`
     SELECT i.id AS id
     FROM interviews i
     LEFT JOIN messages m ON m.interview_id = i.id
     GROUP BY i.id, i.created_at
     ORDER BY COALESCE(MAX(m.created_at), i.created_at) DESC
     LIMIT 1;
-  `);
+  `, options);
 
   if (rows.length === 0) {
-    throw new Error("No saved interviews found in local D1.");
+    throw new Error(
+      `No saved interviews found in ${options.remote ? "remote" : "local"} D1.`,
+    );
   }
 
   return rows[0].id;
 }
 
-function exportInterview(interviewId, customOutPath) {
+function exportInterview(interviewId, customOutPath, options) {
   const safeSqlId = escapeSqlString(interviewId);
-  const interviews = queryLocalD1(
+  const interviews = queryD1(
     `SELECT id, created_at FROM interviews WHERE id = ${safeSqlId} LIMIT 1;`,
+    options,
   );
 
   if (interviews.length === 0) {
-    throw new Error(`Interview "${interviewId}" was not found in local D1.`);
+    throw new Error(
+      `Interview "${interviewId}" was not found in ${options.remote ? "remote" : "local"} D1.`,
+    );
   }
 
-  const messages = queryLocalD1(`
+  const messages = queryD1(`
     SELECT role, text, created_at
     FROM messages
     WHERE interview_id = ${safeSqlId}
     ORDER BY id ASC;
-  `);
+  `, options);
 
-  const teachers = queryLocalD1(`
+  const teachers = queryD1(`
     SELECT teacher_name, subjects, created_at
     FROM teacher_list_entries
     WHERE interview_id = ${safeSqlId}
     ORDER BY id ASC;
-  `);
+  `, options);
 
-  const reports = queryLocalD1(`
+  const reports = queryD1(`
     SELECT is_partial, missing_topics_json, report_text, created_at
     FROM interview_reports
     WHERE interview_id = ${safeSqlId}
     ORDER BY id DESC
     LIMIT 1;
-  `);
+  `, options);
 
   const interview = interviews[0];
   const latestReport = reports[0] || null;
@@ -216,7 +226,14 @@ function exportInterview(interviewId, customOutPath) {
 }
 
 function parseArgs(argv) {
-  const args = { list: false, latest: false, interviewId: "", out: "", help: false };
+  const args = {
+    list: false,
+    latest: false,
+    remote: false,
+    interviewId: "",
+    out: "",
+    help: false,
+  };
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -224,6 +241,8 @@ function parseArgs(argv) {
       args.list = true;
     } else if (arg === "--latest") {
       args.latest = true;
+    } else if (arg === "--remote" || arg === "-r") {
+      args.remote = true;
     } else if (arg === "--help" || arg === "-h") {
       args.help = true;
     } else if (arg === "--out" || arg === "-o") {
@@ -256,13 +275,17 @@ function main() {
     process.exit(args.help ? 0 : 1);
   }
 
+  const options = { remote: args.remote };
+
   if (args.list) {
-    listInterviews();
+    listInterviews(options);
     return;
   }
 
-  const targetId = args.latest ? findLatestInterviewId() : args.interviewId;
-  exportInterview(targetId, args.out);
+  const targetId = args.latest
+    ? findLatestInterviewId(options)
+    : args.interviewId;
+  exportInterview(targetId, args.out, options);
 }
 
 try {
