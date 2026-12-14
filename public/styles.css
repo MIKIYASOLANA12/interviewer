@@ -799,6 +799,141 @@ body {
   padding-top: 12px;
 }
 
+.modal-card-wide {
+  max-width: 780px;
+}
+
+.report-draft-label {
+  margin: 2px 0 0;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #9a3412;
+}
+
+.report-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.report-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.report-badge-partial {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: #9a3412;
+}
+
+.report-badge-complete {
+  background: #e8f5ee;
+  border: 1px solid #b7dfc8;
+  color: #166534;
+}
+
+.report-timestamp {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.report-missing-box {
+  padding: 12px 14px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  font-size: 0.9rem;
+}
+
+.report-missing-box strong {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.report-missing-box ul {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.report-content {
+  line-height: 1.55;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+
+.report-content h2,
+.report-content h3,
+.report-content h4 {
+  margin: 16px 0 6px;
+  font-size: 1.05rem;
+  color: var(--primary);
+}
+
+.report-content h2:first-child,
+.report-content h3:first-child {
+  margin-top: 0;
+}
+
+.report-content p {
+  margin: 0 0 8px;
+}
+
+.report-content ul,
+.report-content ol {
+  margin: 4px 0 10px;
+  padding-left: 22px;
+}
+
+.report-content li + li {
+  margin-top: 4px;
+}
+
+.report-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 8px 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.report-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.report-table th,
+.report-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.report-table th:last-child,
+.report-table td:last-child {
+  border-right: none;
+}
+
+.report-table tr:last-child td {
+  border-bottom: none;
+}
+
+.report-table th {
+  background: var(--surface-muted);
+  font-weight: 700;
+}
+
 [hidden] {
   display: none !important;
 }

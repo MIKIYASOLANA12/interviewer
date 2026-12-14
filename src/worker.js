@@ -7,6 +7,7 @@ const MAX_REGULAR_CHOICES = 3;
 const MAX_ID_LENGTH = 128;
 const MAX_IMAGE_BASE64_LENGTH = 6_000_000;
 const MAX_TEACHER_ROWS = 300;
+const REPORT_LABEL = "AI draft - to be checked by the Principal";
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   "image/jpeg",
   "image/png",
@@ -102,6 +103,50 @@ const RESPONSE_SCHEMA = {
     },
   },
   required: ["message", "choices"],
+};
+
+const REPORT_INSTRUCTIONS = `You are writing the FINAL REPORT for the Akaki Adventist School requirements interview.
+Follow the FINAL REPORT, TAGS, and topic rules in the interviewer instructions strictly.
+
+STRICT REPORT RULES:
+1. English prose, exact names: Write the report in English. Keep every teacher name, person name, and subject EXACTLY as saved in the conversation and confirmed teacher list. If a name or subject is in Amharic/Ethiopic script, keep that exact Amharic spelling and script—NEVER translate or transliterate names or subjects into English letters.
+2. Original Amharic beside English: Whenever an important fact, problem, cause, wish, access rule, or disputed point came from an Amharic answer by the Principal, put his exact original Amharic words in parentheses right beside the English statement (for example: Attendance is tracked on paper ("በየቀኑ በወረቀት ይመዘገባል")) so any translation mistake can be checked.
+3. Never invent facts: Use ONLY what is in the saved messages and confirmed teacher list below. Put anything missing, unclear, or unverified under "Open questions". Never fill gaps or smooth over disputed items; mark anything the Principal disputed.
+4. Partial vs Complete check: Compare the saved messages against all 13 topics across the 3 sessions:
+   - Session 1: 1. Biggest problems, 2. Principal's daily, weekly and yearly work and decisions, 3. First screen after login
+   - Session 2: 4. Teachers, subjects and sections, 6. Attendance, 7. Marks and report cards, 8. Online tutorial classes
+   - Session 3: 5. Vice Principal's work, 9. Parents, 10. Clubs, material requests and budget, 11. Who sees and changes what, 12. What the AI must never do, 13. Computers, internet and electricity
+   If ANY of the 13 topics or 3 sessions were not completed, set "isPartial": true and list every missing or unfinished topic in "missingTopics". Only set "isPartial": false and "missingTopics": [] when all 13 topics across all 3 sessions were completed.
+5. Required Markdown sections inside "reportMarkdown":
+   - ## Confirmed facts (tag each fact with [said by Principal], [shown in document], or [your inference, needs confirmation], include who really knows it, and mark anything disputed)
+   - ## Wishes
+   - ## Problems (include the cause found, or note if the cause is still open)
+   - ## Access table (Markdown table for ONLY marks, attendance, budget showing view / edit / none from his answers; if Topic 11 was not asked yet, put "Not yet asked" in the cells and list uncovered data types under Open questions)
+   - ## Documents collected (list the confirmed teacher list with exact saved names and subjects, or state none collected)
+   - ## Open questions (include uncovered data types, unclear items, and missing information)
+   - ## Confirm with others (what to check with the Vice Principal and teachers—mention a registrar ONLY if the Principal confirmed the school has one—and what test to run, e.g., reproducing last term's report card for 5 anonymized students)`;
+
+const REPORT_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    isPartial: {
+      type: "BOOLEAN",
+      description:
+        "True if any of the 3 sessions or 13 topics were not finished; false only when all 13 topics were completed.",
+    },
+    missingTopics: {
+      type: "ARRAY",
+      description:
+        "List of missing or unfinished topics from Topics 1-13 when isPartial is true.",
+      items: { type: "STRING" },
+    },
+    reportMarkdown: {
+      type: "STRING",
+      description:
+        "The full final report in English Markdown containing all required sections.",
+    },
+  },
+  required: ["isPartial", "missingTopics", "reportMarkdown"],
 };
 
 /**
@@ -451,7 +496,11 @@ async function callGemini(env, payload) {
     };
   }
 
-  return { ok: true, rawText };
+  return {
+    ok: true,
+    rawText,
+    finishReason: candidate?.finishReason || "STOP",
+  };
 }
 
 function normalizeCellText(value) {
@@ -907,6 +956,271 @@ async function handleChatRequest(request, env) {
   });
 }
 
+function parseReportPayload(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {
+      error: "The report output was cut off or invalid. Please tap Retry.",
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      error: "The report output had an unexpected format. Please tap Retry.",
+    };
+  }
+
+  const reportText =
+    typeof parsed.reportMarkdown === "string"
+      ? parsed.reportMarkdown.trim()
+      : "";
+  if (!reportText) {
+    return {
+      error: "The generated report was empty. Please tap Retry.",
+    };
+  }
+
+  const rawTopics = Array.isArray(parsed.missingTopics)
+    ? parsed.missingTopics
+    : [];
+  const seen = new Set();
+  const missingTopics = [];
+  for (const item of rawTopics) {
+    const cleaned = normalizeCellText(item);
+    if (!cleaned) {
+      continue;
+    }
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      missingTopics.push(cleaned);
+    }
+  }
+
+  const isPartial = Boolean(parsed.isPartial) || missingTopics.length > 0;
+  return { isPartial, missingTopics, reportText };
+}
+
+async function saveReportToD1(db, interviewId, report) {
+  const statements = [
+    db
+      .prepare("INSERT OR IGNORE INTO interviews (id, created_at) VALUES (?, ?)")
+      .bind(interviewId, report.createdAt),
+    db
+      .prepare(
+        "INSERT INTO interview_reports (interview_id, is_partial, missing_topics_json, report_text, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(
+        interviewId,
+        report.isPartial ? 1 : 0,
+        JSON.stringify(report.missingTopics),
+        report.reportText,
+        report.createdAt,
+      ),
+  ];
+  await db.batch(statements);
+}
+
+/**
+ * Handle POST /api/report: generate the final report from saved D1 messages + confirmed teacher list.
+ */
+async function handleCreateReport(request, env) {
+  if (request.method !== "POST") {
+    return jsonResponse(
+      { error: "Method not allowed. Use POST." },
+      405,
+      { Allow: "POST" },
+    );
+  }
+
+  if (!env.DB) {
+    return jsonResponse(
+      { error: "D1 database binding (DB) is missing in wrangler.jsonc." },
+      500,
+    );
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "Invalid JSON request body." }, 400);
+  }
+
+  const interviewId =
+    typeof body?.interviewId === "string" ? body.interviewId.trim() : "";
+  if (!interviewId || interviewId.length > MAX_ID_LENGTH) {
+    return jsonResponse(
+      { error: "Request body must include a valid interviewId." },
+      400,
+    );
+  }
+
+  // If a previous generation succeeded but saving failed, allow retrying the save directly.
+  if (body?.unsavedReport && typeof body.unsavedReport === "object") {
+    const u = body.unsavedReport;
+    const reportText = typeof u.reportText === "string" ? u.reportText.trim() : "";
+    const missingTopics = Array.isArray(u.missingTopics)
+      ? u.missingTopics.map((t) => normalizeCellText(t)).filter(Boolean)
+      : [];
+    const isPartial = Boolean(u.isPartial) || missingTopics.length > 0;
+    const createdAt =
+      typeof u.createdAt === "string" && !Number.isNaN(Date.parse(u.createdAt))
+        ? u.createdAt.trim()
+        : new Date().toISOString();
+
+    if (reportText) {
+      const report = {
+        label: REPORT_LABEL,
+        isPartial,
+        missingTopics,
+        reportText,
+        createdAt,
+        saved: true,
+      };
+      try {
+        await saveReportToD1(env.DB, interviewId, report);
+        return jsonResponse({ report });
+      } catch {
+        return jsonResponse(
+          {
+            error:
+              "Could not save the report to the local D1 database. Tap Retry to save it.",
+            unsavedReport: { ...report, saved: false },
+          },
+          500,
+        );
+      }
+    }
+  }
+
+  let savedMessages = [];
+  let savedTeachers = [];
+  try {
+    const msgRes = await env.DB.prepare(
+      "SELECT role, text, created_at FROM messages WHERE interview_id = ? ORDER BY id ASC",
+    )
+      .bind(interviewId)
+      .all();
+    const teacherRes = await env.DB.prepare(
+      "SELECT teacher_name, subjects FROM teacher_list_entries WHERE interview_id = ? ORDER BY id ASC",
+    )
+      .bind(interviewId)
+      .all();
+    savedMessages = Array.isArray(msgRes?.results) ? msgRes.results : [];
+    savedTeachers = Array.isArray(teacherRes?.results)
+      ? teacherRes.results
+      : [];
+  } catch {
+    return jsonResponse(
+      {
+        error:
+          "Could not read saved interview data from the local D1 database. Please tap Retry.",
+      },
+      500,
+    );
+  }
+
+  if (savedMessages.length === 0 && savedTeachers.length === 0) {
+    return jsonResponse(
+      {
+        error:
+          "There are no saved messages or confirmed teachers yet. Answer at least one question before creating a report.",
+      },
+      400,
+    );
+  }
+
+  const transcriptLines = savedMessages.map((m) => {
+    const speaker = m.role === "user" ? "Principal" : "Interviewer";
+    return `[${m.created_at}] ${speaker}: ${m.text}`;
+  });
+
+  const teacherLines =
+    savedTeachers.length > 0
+      ? savedTeachers.map(
+          (t, i) => `${i + 1}. ${t.teacher_name} — ${t.subjects}`,
+        )
+      : ["(No teacher list confirmed yet)"];
+
+  const sourcePrompt = [
+    "Create the FINAL REPORT strictly from the saved data below.",
+    "",
+    "CONFIRMED TEACHER LIST (keep exact spelling and script):",
+    ...teacherLines,
+    "",
+    "SAVED INTERVIEW MESSAGES (chronological):",
+    ...(transcriptLines.length > 0
+      ? transcriptLines
+      : ["(No conversation messages saved yet)"]),
+  ].join("\n");
+
+  const geminiResult = await callGemini(env, {
+    system_instruction: {
+      parts: [
+        { text: interviewerPrompt },
+        { text: REPORT_INSTRUCTIONS },
+      ],
+    },
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: sourcePrompt }],
+      },
+    ],
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: REPORT_SCHEMA,
+      maxOutputTokens: 8192,
+    },
+  });
+
+  if (!geminiResult.ok) {
+    return jsonResponse({ error: geminiResult.error }, geminiResult.status);
+  }
+
+  if (geminiResult.finishReason && geminiResult.finishReason !== "STOP") {
+    return jsonResponse(
+      {
+        error: `The report was cut off before finishing (${geminiResult.finishReason}). Please tap Retry.`,
+      },
+      502,
+    );
+  }
+
+  const parsedReport = parseReportPayload(geminiResult.rawText);
+  if (parsedReport.error) {
+    return jsonResponse({ error: parsedReport.error }, 502);
+  }
+
+  const createdAt = new Date().toISOString();
+  const report = {
+    label: REPORT_LABEL,
+    isPartial: parsedReport.isPartial,
+    missingTopics: parsedReport.missingTopics,
+    reportText: parsedReport.reportText,
+    createdAt,
+    saved: true,
+  };
+
+  try {
+    await saveReportToD1(env.DB, interviewId, report);
+  } catch {
+    return jsonResponse(
+      {
+        error:
+          "The report was generated, but saving it to the local D1 database failed. Tap Retry to save it.",
+        unsavedReport: { ...report, saved: false },
+      },
+      500,
+    );
+  }
+
+  return jsonResponse({ report });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -921,6 +1235,10 @@ export default {
 
     if (url.pathname === "/api/teacher-list/save") {
       return handleTeacherListSave(request, env);
+    }
+
+    if (url.pathname === "/api/report") {
+      return handleCreateReport(request, env);
     }
 
     if (url.pathname.startsWith("/api/")) {

@@ -59,6 +59,7 @@ function listInterviews() {
       i.created_at AS started_at,
       COUNT(m.id) AS message_count,
       (SELECT COUNT(*) FROM teacher_list_entries t WHERE t.interview_id = i.id) AS teacher_count,
+      (SELECT COUNT(*) FROM interview_reports r WHERE r.interview_id = i.id) AS report_count,
       MAX(m.created_at) AS last_message_at
     FROM interviews i
     LEFT JOIN messages m ON m.interview_id = i.id
@@ -78,6 +79,7 @@ function listInterviews() {
     console.log(`  Updated:  ${row.last_message_at || row.started_at}`);
     console.log(`  Messages: ${row.message_count}`);
     console.log(`  Teachers: ${row.teacher_count}`);
+    console.log(`  Reports:  ${row.report_count}`);
   }
 }
 
@@ -122,7 +124,16 @@ function exportInterview(interviewId, customOutPath) {
     ORDER BY id ASC;
   `);
 
+  const reports = queryLocalD1(`
+    SELECT is_partial, missing_topics_json, report_text, created_at
+    FROM interview_reports
+    WHERE interview_id = ${safeSqlId}
+    ORDER BY id DESC
+    LIMIT 1;
+  `);
+
   const interview = interviews[0];
+  const latestReport = reports[0] || null;
   const lines = [
     "Akaki Adventist School — Requirements Interview",
     `Interview ID: ${interview.id}`,
@@ -130,11 +141,44 @@ function exportInterview(interviewId, customOutPath) {
     `Exported: ${new Date().toISOString()}`,
     `Messages: ${messages.length}`,
     `Confirmed Teachers: ${teachers.length}`,
+    `Saved Final Report: ${latestReport ? "Yes" : "No"}`,
     "============================================================",
     "",
-    "CONFIRMED TEACHER LIST",
-    "----------------------",
+    "FINAL REPORT",
+    "------------",
   ];
+
+  if (!latestReport) {
+    lines.push("(No final report generated yet)");
+  } else {
+    let missingTopics = [];
+    try {
+      const parsed = JSON.parse(latestReport.missing_topics_json || "[]");
+      if (Array.isArray(parsed)) {
+        missingTopics = parsed;
+      }
+    } catch {
+      missingTopics = [];
+    }
+
+    lines.push("Label: AI draft - to be checked by the Principal");
+    lines.push(
+      `Status: ${latestReport.is_partial ? "Partial Report (sessions not finished)" : "Complete Report"}`,
+    );
+    lines.push(`Generated: ${latestReport.created_at}`);
+    if (missingTopics.length > 0) {
+      lines.push("Missing Topics:");
+      missingTopics.forEach((topic) => {
+        lines.push(`- ${topic}`);
+      });
+    }
+    lines.push("");
+    lines.push(String(latestReport.report_text ?? "").replace(/\r?\n/g, "\r\n"));
+  }
+
+  lines.push("");
+  lines.push("CONFIRMED TEACHER LIST");
+  lines.push("----------------------");
 
   if (teachers.length === 0) {
     lines.push("(No teacher list entries saved)");

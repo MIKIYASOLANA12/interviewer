@@ -2,6 +2,7 @@ const STORAGE_MESSAGES_KEY = "akaki_interview_messages_v1";
 const STORAGE_INTERVIEW_ID_KEY = "akaki_interview_id_v1";
 const STORAGE_DRAFT_KEY = "akaki_interview_draft_v1";
 const STORAGE_TEACHER_COUNT_KEY = "akaki_interview_teacher_count_v1";
+const STORAGE_REPORT_KEY = "akaki_interview_report_v1";
 const MAX_REGULAR_CHOICES = 3;
 
 const elements = {
@@ -50,6 +51,23 @@ const elements = {
   teacherSaveErrorText: document.getElementById("teacher-save-error-text"),
   teacherDiscardBtn: document.getElementById("teacher-discard-btn"),
   teacherConfirmSaveBtn: document.getElementById("teacher-confirm-save-btn"),
+  createReportBtn: document.getElementById("create-report-btn"),
+  viewReportBtn: document.getElementById("view-report-btn"),
+  reportModal: document.getElementById("report-modal"),
+  reportCloseBtn: document.getElementById("report-close-btn"),
+  reportStepLoading: document.getElementById("report-step-loading"),
+  reportStepError: document.getElementById("report-step-error"),
+  reportErrorText: document.getElementById("report-error-text"),
+  reportRetryBtn: document.getElementById("report-retry-btn"),
+  reportErrorCloseBtn: document.getElementById("report-error-close-btn"),
+  reportStepView: document.getElementById("report-step-view"),
+  reportStatusBadge: document.getElementById("report-status-badge"),
+  reportTimestamp: document.getElementById("report-timestamp"),
+  reportMissingBox: document.getElementById("report-missing-box"),
+  reportMissingList: document.getElementById("report-missing-list"),
+  reportContent: document.getElementById("report-content"),
+  reportRegenerateBtn: document.getElementById("report-regenerate-btn"),
+  reportDoneBtn: document.getElementById("report-done-btn"),
 };
 
 function generateId() {
@@ -90,6 +108,56 @@ function loadTeacherCount(hadMissingInterviewId) {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   } catch {
     return 0;
+  }
+}
+
+function saveReportToStorage(report) {
+  try {
+    if (!report) {
+      window.localStorage.removeItem(STORAGE_REPORT_KEY);
+    } else {
+      window.localStorage.setItem(STORAGE_REPORT_KEY, JSON.stringify(report));
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function loadStoredReport(hadMissingInterviewId) {
+  if (hadMissingInterviewId) {
+    saveReportToStorage(null);
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(STORAGE_REPORT_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      typeof parsed.reportText !== "string" ||
+      !parsed.reportText.trim()
+    ) {
+      return null;
+    }
+    return {
+      label:
+        typeof parsed.label === "string" && parsed.label.trim()
+          ? parsed.label.trim()
+          : "AI draft - to be checked by the Principal",
+      isPartial: Boolean(parsed.isPartial),
+      missingTopics: Array.isArray(parsed.missingTopics)
+        ? parsed.missingTopics.filter((t) => typeof t === "string" && t.trim())
+        : [],
+      reportText: parsed.reportText.trim(),
+      createdAt:
+        typeof parsed.createdAt === "string" ? parsed.createdAt : "",
+      saved: Boolean(parsed.saved),
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -172,6 +240,7 @@ function loadInitialSession() {
     interviewId,
     messages,
     teacherSavedCount: loadTeacherCount(hadMissingInterviewId),
+    report: loadStoredReport(hadMissingInterviewId),
     needsLegacyBackfill:
       messages.length > 0 &&
       (hadMissingInterviewId || messages.some((msg) => !msg.saved && msg.role === "model")),
@@ -184,6 +253,7 @@ const state = {
   interviewId: initialSession.interviewId,
   messages: initialSession.messages,
   teacherSavedCount: initialSession.teacherSavedCount,
+  report: initialSession.report,
   needsLegacyBackfill: initialSession.needsLegacyBackfill,
   isLoading: false,
   isWaitingForAi: false,
@@ -201,6 +271,12 @@ const state = {
     createdAt: "",
     saveError: "",
     isSaving: false,
+  },
+  reportModal: {
+    open: false,
+    step: "view",
+    error: "",
+    unsavedReport: null,
   },
 };
 
@@ -308,10 +384,28 @@ function appendFormattedInline(parent, text) {
   }
 }
 
+function splitMarkdownTableRow(line) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) {
+    return null;
+  }
+  const inner = trimmed.slice(1, -1);
+  return inner.split("|").map((cell) => cell.trim());
+}
+
+function isMarkdownTableSeparator(line) {
+  const cells = splitMarkdownTableRow(line);
+  return (
+    Array.isArray(cells) &&
+    cells.length > 0 &&
+    cells.every((cell) => /^:?-{3,}:?$/.test(cell))
+  );
+}
+
 /**
- * Render multi-paragraph, bullet-list, and numbered-list text safely into a bubble.
+ * Render multi-paragraph, bullet-list, numbered-list, and (optionally) headings/tables safely via DOM nodes.
  */
-function renderMessageContent(container, text) {
+function renderMessageContent(container, text, { allowMarkdownBlocks = false } = {}) {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   let activeList = null;
   let activeListTag = null;
@@ -358,13 +452,74 @@ function renderMessageContent(container, text) {
     activeList.appendChild(li);
   };
 
-  for (const rawLine of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
     const trimmed = rawLine.trim();
 
     if (!trimmed) {
       flushParagraph();
       flushList();
       continue;
+    }
+
+    if (allowMarkdownBlocks) {
+      const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (headingMatch) {
+        flushParagraph();
+        flushList();
+        const level = Math.min(4, Math.max(2, headingMatch[1].length));
+        const heading = document.createElement(`h${level}`);
+        appendFormattedInline(heading, headingMatch[2]);
+        container.appendChild(heading);
+        continue;
+      }
+
+      if (
+        i + 1 < lines.length &&
+        splitMarkdownTableRow(trimmed) &&
+        isMarkdownTableSeparator(lines[i + 1])
+      ) {
+        flushParagraph();
+        flushList();
+        const headers = splitMarkdownTableRow(trimmed);
+        i += 2;
+
+        const wrap = document.createElement("div");
+        wrap.className = "report-table-wrap";
+        const table = document.createElement("table");
+        table.className = "report-table";
+
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        for (const cell of headers) {
+          const th = document.createElement("th");
+          appendFormattedInline(th, cell);
+          headRow.appendChild(th);
+        }
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        while (i < lines.length) {
+          const rowCells = splitMarkdownTableRow(lines[i]);
+          if (!rowCells) {
+            i -= 1;
+            break;
+          }
+          const tr = document.createElement("tr");
+          for (let col = 0; col < headers.length; col++) {
+            const td = document.createElement("td");
+            appendFormattedInline(td, rowCells[col] || "");
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+          i += 1;
+        }
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+        continue;
+      }
     }
 
     const bulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
@@ -522,6 +677,9 @@ function render() {
   elements.confirmResetYes.disabled = state.isLoading;
   elements.retryBtn.disabled = state.isLoading;
   elements.teacherPhotoBtn.disabled = state.isLoading;
+  elements.createReportBtn.disabled = state.isLoading;
+  elements.viewReportBtn.disabled = state.isLoading;
+  elements.viewReportBtn.hidden = !state.report;
 
   if (state.teacherSavedCount > 0) {
     elements.teacherSavedBadge.textContent = `${state.teacherSavedCount} saved`;
@@ -548,6 +706,7 @@ function render() {
   }
 
   renderTeacherModal();
+  renderReportModal();
 
   if (showChatArea) {
     scrollMessagesToBottom();
@@ -866,11 +1025,14 @@ function confirmResetInterview() {
     return;
   }
   closeTeacherModal();
+  closeReportModal();
   state.interviewId = generateId();
   saveInterviewId(state.interviewId);
   state.messages = [];
   state.teacherSavedCount = 0;
   saveTeacherCount(0);
+  state.report = null;
+  saveReportToStorage(null);
   state.needsLegacyBackfill = false;
   state.lastError = null;
   state.teacherStatus = null;
@@ -880,6 +1042,160 @@ function confirmResetInterview() {
   resizeTextarea();
   elements.confirmResetBar.hidden = true;
   render();
+}
+
+function renderReportModal() {
+  const modal = state.reportModal;
+  elements.reportModal.hidden = !modal.open;
+  if (!modal.open) {
+    return;
+  }
+
+  elements.reportStepLoading.hidden = modal.step !== "loading";
+  elements.reportStepError.hidden = modal.step !== "error";
+  elements.reportStepView.hidden = modal.step !== "view";
+
+  const isBusy = modal.step === "loading";
+  elements.reportCloseBtn.disabled = isBusy;
+  elements.reportRetryBtn.disabled = isBusy;
+  elements.reportRegenerateBtn.disabled = isBusy;
+
+  if (modal.step === "error") {
+    elements.reportErrorText.textContent = modal.error;
+  }
+
+  if (modal.step === "view" && state.report) {
+    const report = state.report;
+    elements.reportStatusBadge.textContent = report.isPartial
+      ? "Partial Report (sessions not finished)"
+      : "Complete Report";
+    elements.reportStatusBadge.className = report.isPartial
+      ? "report-badge report-badge-partial"
+      : "report-badge report-badge-complete";
+
+    elements.reportTimestamp.textContent = report.createdAt
+      ? `Generated ${new Date(report.createdAt).toLocaleString()} · Saved locally`
+      : "Saved locally";
+
+    if (report.isPartial && report.missingTopics.length > 0) {
+      elements.reportMissingList.replaceChildren();
+      for (const topic of report.missingTopics) {
+        const li = document.createElement("li");
+        li.textContent = topic;
+        elements.reportMissingList.appendChild(li);
+      }
+      elements.reportMissingBox.hidden = false;
+    } else {
+      elements.reportMissingList.replaceChildren();
+      elements.reportMissingBox.hidden = true;
+    }
+
+    elements.reportContent.replaceChildren();
+    renderMessageContent(elements.reportContent, report.reportText, {
+      allowMarkdownBlocks: true,
+    });
+  }
+}
+
+function openExistingReport() {
+  if (!state.report || state.isLoading) {
+    return;
+  }
+  state.reportModal = {
+    open: true,
+    step: "view",
+    error: "",
+    unsavedReport: null,
+  };
+  renderReportModal();
+}
+
+function closeReportModal() {
+  if (state.reportModal.step === "loading") {
+    return;
+  }
+  state.reportModal = {
+    open: false,
+    step: "view",
+    error: "",
+    unsavedReport: null,
+  };
+  renderReportModal();
+}
+
+async function generateFinalReport({ useUnsavedRetry = false } = {}) {
+  if (state.isLoading) {
+    return;
+  }
+
+  state.reportModal.open = true;
+  state.reportModal.step = "loading";
+  state.reportModal.error = "";
+  elements.confirmResetBar.hidden = true;
+  renderReportModal();
+
+  // Flush any unsaved chat turns to D1 before generating the report from D1.
+  if (!useUnsavedRetry && state.messages.some((msg) => !msg.saved)) {
+    await requestAssistantReply({ saveOnly: true });
+    if (state.lastError) {
+      state.reportModal.step = "error";
+      state.reportModal.error = state.lastError;
+      renderReportModal();
+      return;
+    }
+  }
+
+  try {
+    const payload =
+      useUnsavedRetry && state.reportModal.unsavedReport
+        ? {
+            interviewId: state.interviewId,
+            unsavedReport: state.reportModal.unsavedReport,
+          }
+        : { interviewId: state.interviewId };
+
+    const response = await fetch("/api/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+
+    if (!response.ok) {
+      if (data?.unsavedReport) {
+        state.reportModal.unsavedReport = data.unsavedReport;
+      }
+      const serverMsg =
+        typeof data?.error === "string" && data.error.trim()
+          ? data.error.trim()
+          : `Server returned HTTP ${response.status}.`;
+      throw new Error(serverMsg);
+    }
+
+    if (!data?.report || typeof data.report.reportText !== "string") {
+      throw new Error("The server returned an empty final report. Please tap Retry.");
+    }
+
+    state.reportModal.unsavedReport = null;
+    state.report = data.report;
+    saveReportToStorage(state.report);
+    state.reportModal.step = "view";
+    render();
+  } catch (err) {
+    const isNetworkError =
+      err instanceof TypeError && /fetch|network/i.test(err.message);
+    state.reportModal.step = "error";
+    state.reportModal.error = isNetworkError
+      ? "Cannot reach the local server to create the report. Check your connection and tap Retry."
+      : err?.message || "Could not generate the final report. Tap Retry to try again.";
+    renderReportModal();
+  }
 }
 
 function openTeacherReminder() {
@@ -1313,6 +1629,24 @@ async function init() {
     handleConfirmSaveTeacherList,
   );
 
+  elements.createReportBtn.addEventListener("click", () => {
+    state.reportModal.unsavedReport = null;
+    generateFinalReport({ useUnsavedRetry: false });
+  });
+  elements.viewReportBtn.addEventListener("click", openExistingReport);
+  elements.reportCloseBtn.addEventListener("click", closeReportModal);
+  elements.reportErrorCloseBtn.addEventListener("click", closeReportModal);
+  elements.reportDoneBtn.addEventListener("click", closeReportModal);
+  elements.reportRetryBtn.addEventListener("click", () => {
+    generateFinalReport({
+      useUnsavedRetry: Boolean(state.reportModal.unsavedReport),
+    });
+  });
+  elements.reportRegenerateBtn.addEventListener("click", () => {
+    state.reportModal.unsavedReport = null;
+    generateFinalReport({ useUnsavedRetry: false });
+  });
+
   elements.newInterviewBtn.addEventListener("click", openResetConfirmation);
   elements.confirmResetCancel.addEventListener("click", closeResetConfirmation);
   elements.confirmResetYes.addEventListener("click", confirmResetInterview);
@@ -1343,7 +1677,9 @@ async function init() {
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
-      if (state.teacherModal.open) {
+      if (state.reportModal.open) {
+        closeReportModal();
+      } else if (state.teacherModal.open) {
         closeTeacherModal();
       } else if (!elements.confirmResetBar.hidden) {
         closeResetConfirmation();
