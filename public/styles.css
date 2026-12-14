@@ -451,6 +451,25 @@ body {
   }
 }
 
+.status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 12px 10px;
+  padding: 10px 14px;
+  background: #e8f5ee;
+  border: 1px solid #b7dfc8;
+  border-radius: var(--radius-md);
+  color: #166534;
+  font-size: 0.9rem;
+  flex-shrink: 0;
+}
+
+.status-text {
+  margin: 0;
+}
+
 .error-banner {
   display: flex;
   flex-wrap: wrap;
@@ -544,6 +563,240 @@ body {
   .composer-hint {
     display: none;
   }
+}
+
+.composer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.teacher-saved-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #e8f5ee;
+  color: #166534;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 12px;
+  background: rgba(16, 24, 40, 0.52);
+}
+
+@media (min-width: 640px) {
+  .modal-backdrop {
+    align-items: center;
+    padding: 20px;
+  }
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 640px;
+  max-height: 90dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.modal-header h2 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+
+.modal-body {
+  padding: 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.privacy-callout {
+  padding: 14px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-md);
+}
+
+.privacy-callout strong {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.privacy-callout ul {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.privacy-callout p {
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.teacher-count-note {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #166534;
+}
+
+.teacher-privacy-note,
+.review-intro {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--text-muted);
+}
+
+.reading-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 0 4px;
+}
+
+.reading-status p {
+  margin: 0;
+  font-weight: 500;
+}
+
+.teacher-notes-banner {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  font-size: 0.88rem;
+}
+
+.teacher-warn-banner {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  font-size: 0.88rem;
+}
+
+.modal-error-box {
+  padding: 12px 14px;
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-sm);
+  color: var(--error-text);
+  font-size: 0.9rem;
+}
+
+.modal-error-box strong {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.modal-error-box p {
+  margin: 0;
+}
+
+.teacher-rows-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.teacher-row-card {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+}
+
+@media (min-width: 560px) {
+  .teacher-row-card {
+    grid-template-columns: 1fr 1fr auto;
+    align-items: end;
+  }
+}
+
+.teacher-row-card.has-unreadable {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+.teacher-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.teacher-field label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.teacher-field input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.95rem;
+}
+
+.teacher-field input:focus {
+  outline: 2px solid var(--primary);
+  outline-offset: -1px;
+}
+
+.teacher-remove-btn {
+  min-height: 40px;
+  padding: 6px 12px;
+}
+
+.modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.modal-actions-split {
+  justify-content: flex-end;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
 }
 
 [hidden] {

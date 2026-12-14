@@ -58,6 +58,7 @@ function listInterviews() {
       i.id AS id,
       i.created_at AS started_at,
       COUNT(m.id) AS message_count,
+      (SELECT COUNT(*) FROM teacher_list_entries t WHERE t.interview_id = i.id) AS teacher_count,
       MAX(m.created_at) AS last_message_at
     FROM interviews i
     LEFT JOIN messages m ON m.interview_id = i.id
@@ -76,6 +77,7 @@ function listInterviews() {
     console.log(`  Started:  ${row.started_at}`);
     console.log(`  Updated:  ${row.last_message_at || row.started_at}`);
     console.log(`  Messages: ${row.message_count}`);
+    console.log(`  Teachers: ${row.teacher_count}`);
   }
 }
 
@@ -113,6 +115,13 @@ function exportInterview(interviewId, customOutPath) {
     ORDER BY id ASC;
   `);
 
+  const teachers = queryLocalD1(`
+    SELECT teacher_name, subjects, created_at
+    FROM teacher_list_entries
+    WHERE interview_id = ${safeSqlId}
+    ORDER BY id ASC;
+  `);
+
   const interview = interviews[0];
   const lines = [
     "Akaki Adventist School — Requirements Interview",
@@ -120,9 +129,25 @@ function exportInterview(interviewId, customOutPath) {
     `Started: ${interview.created_at}`,
     `Exported: ${new Date().toISOString()}`,
     `Messages: ${messages.length}`,
+    `Confirmed Teachers: ${teachers.length}`,
     "============================================================",
     "",
+    "CONFIRMED TEACHER LIST",
+    "----------------------",
   ];
+
+  if (teachers.length === 0) {
+    lines.push("(No teacher list entries saved)");
+  } else {
+    teachers.forEach((teacher, idx) => {
+      lines.push(`${idx + 1}. ${teacher.teacher_name} — ${teacher.subjects}`);
+    });
+  }
+
+  lines.push("");
+  lines.push("CONVERSATION TRANSCRIPT");
+  lines.push("-----------------------");
+  lines.push("");
 
   for (const msg of messages) {
     const speaker = msg.role === "user" ? "Principal" : "Interviewer";

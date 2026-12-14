@@ -5,6 +5,54 @@ const REQUEST_TIMEOUT_MS = 45000;
 const MAX_MESSAGES = 200;
 const MAX_REGULAR_CHOICES = 3;
 const MAX_ID_LENGTH = 128;
+const MAX_IMAGE_BASE64_LENGTH = 6_000_000;
+const MAX_TEACHER_ROWS = 300;
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+
+const TEACHER_LIST_INSTRUCTIONS = `You read a photo of a school teacher list.
+Extract ONLY teacher names and the subjects they teach.
+
+STRICT RULES:
+1. Extract ONLY teacher names and subjects. Completely ignore and NEVER transcribe phone numbers, ID numbers, salaries, addresses, student names, student grades, or any other details.
+2. Preserve exact script and spelling: write every teacher name and subject in the EXACT script and spelling shown on the list. If it is written in Amharic/Ethiopic script, keep it in Amharic/Ethiopic script. NEVER translate Amharic into English (or English into Amharic), and NEVER convert or transliterate Amharic letters into English/Latin letters.
+3. Never guess unreadable text: if a teacher name or subject (or part of it) is blurry, cut off, covered, or unclear, write "[unreadable]" for that part. Never invent or guess unclear characters.
+4. If the photo is too blurry to read or does not show a teacher list, return an empty "rows" array and explain briefly in "notes".`;
+
+const TEACHER_LIST_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    rows: {
+      type: "ARRAY",
+      description: "Teachers listed in the image (only name and subjects).",
+      items: {
+        type: "OBJECT",
+        properties: {
+          name: {
+            type: "STRING",
+            description:
+              "Teacher name exactly as written in the original script, or [unreadable] if unclear.",
+          },
+          subjects: {
+            type: "STRING",
+            description:
+              "Subjects taught exactly as written in the original script, or [unreadable] if unclear.",
+          },
+        },
+        required: ["name", "subjects"],
+      },
+    },
+    notes: {
+      type: "STRING",
+      description:
+        "Brief note if parts were unreadable or no teacher list was visible.",
+    },
+  },
+  required: ["rows"],
+};
 
 const STRUCTURED_OUTPUT_INSTRUCTIONS = `RESPONSE FORMAT (JSON)
 You must always reply with a JSON object matching the schema:
@@ -291,16 +339,424 @@ function formatGeminiHttpError(status, data, model) {
   }
 
   if (status === 429) {
-    return "Gemini API rate limit or quota reached (HTTP 429). Please wait a moment and try again.";
+    return "Gemini is busy or rate-limited right now (HTTP 429). Please wait a moment and tap Retry.";
   }
 
   if (status >= 500) {
-    return `Gemini AI service returned an error (HTTP ${status}). Please try again shortly.`;
+    return `Gemini AI service is temporarily busy or unavailable (HTTP ${status}). Please tap Retry.`;
   }
 
   return apiMessage
     ? `Gemini request failed (HTTP ${status}): ${apiMessage}`
     : `Gemini request failed (HTTP ${status}).`;
+}
+
+/**
+ * Shared Gemini generateContent request wrapper with API key validation, timeout, and error formatting.
+ */
+async function callGemini(env, payload) {
+  const apiKey =
+    typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
+  if (!apiKey || apiKey === "your_gemini_api_key_here") {
+    return {
+      ok: false,
+      status: 500,
+      error:
+        "GEMINI_API_KEY is missing. Add your key to .dev.vars and restart the local server.",
+    };
+  }
+
+  const model =
+    typeof env.GEMINI_MODEL === "string" ? env.GEMINI_MODEL.trim() : "";
+  if (!model) {
+    return {
+      ok: false,
+      status: 500,
+      error: "GEMINI_MODEL is not configured in wrangler.jsonc.",
+    };
+  }
+
+  const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  let geminiResponse;
+  try {
+    geminiResponse = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    const isTimeout = err?.name === "AbortError";
+    return {
+      ok: false,
+      status: isTimeout ? 504 : 502,
+      error: isTimeout
+        ? "The Gemini AI request timed out. Please tap Retry."
+        : "Could not reach the Gemini AI service. Check your internet connection and tap Retry.",
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  let data = null;
+  try {
+    data = await geminiResponse.json();
+  } catch {
+    data = null;
+  }
+
+  if (!geminiResponse.ok) {
+    const status =
+      geminiResponse.status >= 400 && geminiResponse.status < 500
+        ? geminiResponse.status
+        : 502;
+    return {
+      ok: false,
+      status,
+      error: formatGeminiHttpError(geminiResponse.status, data, model),
+    };
+  }
+
+  const blockReason = data?.promptFeedback?.blockReason;
+  if (blockReason) {
+    return {
+      ok: false,
+      status: 422,
+      error: `The request was blocked by Gemini safety filters (${blockReason}).`,
+    };
+  }
+
+  const candidate = data?.candidates?.[0];
+  const parts = Array.isArray(candidate?.content?.parts)
+    ? candidate.content.parts
+    : [];
+  const rawText = parts
+    .filter((part) => typeof part?.text === "string")
+    .map((part) => part.text)
+    .join("")
+    .trim();
+
+  if (!rawText) {
+    const finishReason = candidate?.finishReason || "EMPTY";
+    return {
+      ok: false,
+      status: 502,
+      error: `Gemini returned an empty reply (${finishReason}). Please tap Retry.`,
+    };
+  }
+
+  return { ok: true, rawText };
+}
+
+function normalizeCellText(value) {
+  return typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
+}
+
+function makeTeacherKey(name, subjects) {
+  return `${normalizeCellText(name)}\u0000${normalizeCellText(subjects)}`;
+}
+
+function parseTeacherExtraction(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {
+      error:
+        "Could not read the teacher list from this photo. Please tap Retry or try a clearer photo.",
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.rows)) {
+    return {
+      error:
+        "Could not read the teacher list from this photo. Please tap Retry or try a clearer photo.",
+    };
+  }
+
+  const rows = [];
+  for (const item of parsed.rows) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const name = normalizeCellText(item.name);
+    const subjects = normalizeCellText(item.subjects);
+    if (!name && !subjects) {
+      continue;
+    }
+    rows.push({
+      name: name || "[unreadable]",
+      subjects: subjects || "[unreadable]",
+    });
+    if (rows.length >= MAX_TEACHER_ROWS) {
+      break;
+    }
+  }
+
+  const notes = typeof parsed.notes === "string" ? parsed.notes.trim() : "";
+  return { rows, notes };
+}
+
+/**
+ * Handle POST /api/teacher-list/extract: send resized photo to Gemini without storing it.
+ */
+async function handleTeacherListExtract(request, env) {
+  if (request.method !== "POST") {
+    return jsonResponse(
+      { error: "Method not allowed. Use POST." },
+      405,
+      { Allow: "POST" },
+    );
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "Invalid JSON request body." }, 400);
+  }
+
+  const mimeType =
+    typeof body?.mimeType === "string" ? body.mimeType.trim().toLowerCase() : "";
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
+    return jsonResponse(
+      { error: "Unsupported image format. Please use a JPEG, PNG, or WebP image." },
+      400,
+    );
+  }
+
+  const imageBase64 =
+    typeof body?.imageBase64 === "string" ? body.imageBase64.trim() : "";
+  if (!imageBase64) {
+    return jsonResponse({ error: "No image data was received." }, 400);
+  }
+  if (imageBase64.length > MAX_IMAGE_BASE64_LENGTH) {
+    return jsonResponse(
+      { error: "The resized image is still too large. Please try a smaller or closer photo." },
+      400,
+    );
+  }
+
+  const geminiResult = await callGemini(env, {
+    system_instruction: {
+      parts: [{ text: TEACHER_LIST_INSTRUCTIONS }],
+    },
+    contents: [
+      {
+        role: "user",
+        parts: [
+          {
+            text: "Extract only teacher names and subjects from this image. Keep exact original spelling and script, never translate or transliterate, and mark unreadable text as [unreadable].",
+          },
+          {
+            inline_data: {
+              mime_type: mimeType,
+              data: imageBase64,
+            },
+          },
+        ],
+      },
+    ],
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: TEACHER_LIST_SCHEMA,
+    },
+  });
+
+  if (!geminiResult.ok) {
+    return jsonResponse({ error: geminiResult.error }, geminiResult.status);
+  }
+
+  const extracted = parseTeacherExtraction(geminiResult.rawText);
+  if (extracted.error) {
+    return jsonResponse({ error: extracted.error }, 502);
+  }
+
+  return jsonResponse({
+    rows: extracted.rows,
+    notes: extracted.notes,
+  });
+}
+
+/**
+ * Handle POST /api/teacher-list/save: save confirmed checked text rows (skipping exact duplicates) in D1.
+ */
+async function handleTeacherListSave(request, env) {
+  if (request.method !== "POST") {
+    return jsonResponse(
+      { error: "Method not allowed. Use POST." },
+      405,
+      { Allow: "POST" },
+    );
+  }
+
+  if (!env.DB) {
+    return jsonResponse(
+      { error: "D1 database binding (DB) is missing in wrangler.jsonc." },
+      500,
+    );
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "Invalid JSON request body." }, 400);
+  }
+
+  const interviewId =
+    typeof body?.interviewId === "string" ? body.interviewId.trim() : "";
+  if (!interviewId || interviewId.length > MAX_ID_LENGTH) {
+    return jsonResponse(
+      { error: "Request body must include a valid interviewId." },
+      400,
+    );
+  }
+
+  const rawSubmissionId =
+    typeof body?.submissionId === "string" ? body.submissionId.trim() : "";
+  const submissionId =
+    rawSubmissionId && rawSubmissionId.length <= MAX_ID_LENGTH
+      ? rawSubmissionId
+      : crypto.randomUUID();
+
+  const rawClientMsgId =
+    typeof body?.clientMsgId === "string" ? body.clientMsgId.trim() : "";
+  const clientMsgId =
+    rawClientMsgId && rawClientMsgId.length <= MAX_ID_LENGTH
+      ? rawClientMsgId
+      : crypto.randomUUID();
+
+  if (!Array.isArray(body?.rows) || body.rows.length === 0) {
+    return jsonResponse(
+      { error: "Please include at least one teacher row before saving." },
+      400,
+    );
+  }
+  if (body.rows.length > MAX_TEACHER_ROWS) {
+    return jsonResponse(
+      { error: `A single upload cannot exceed ${MAX_TEACHER_ROWS} rows.` },
+      400,
+    );
+  }
+
+  const cleanedRows = [];
+  for (const row of body.rows) {
+    if (!row || typeof row !== "object") {
+      return jsonResponse({ error: "Each teacher row must be an object." }, 400);
+    }
+    const name = normalizeCellText(row.name);
+    const subjects = normalizeCellText(row.subjects);
+    if (!name || !subjects) {
+      return jsonResponse(
+        { error: "Every teacher row must have both a name and subjects." },
+        400,
+      );
+    }
+    cleanedRows.push({ name, subjects });
+  }
+
+  const createdAt =
+    typeof body?.createdAt === "string" && !Number.isNaN(Date.parse(body.createdAt))
+      ? body.createdAt.trim()
+      : new Date().toISOString();
+
+  try {
+    const existingResult = await env.DB.prepare(
+      "SELECT teacher_name, subjects FROM teacher_list_entries WHERE interview_id = ?",
+    )
+      .bind(interviewId)
+      .all();
+
+    const existingRows = Array.isArray(existingResult?.results)
+      ? existingResult.results
+      : [];
+    const seenKeys = new Set(
+      existingRows.map((row) => makeTeacherKey(row.teacher_name, row.subjects)),
+    );
+
+    const newRows = [];
+    let skippedDuplicates = 0;
+
+    for (const row of cleanedRows) {
+      const key = makeTeacherKey(row.name, row.subjects);
+      if (seenKeys.has(key)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      seenKeys.add(key);
+      newRows.push(row);
+    }
+
+    let chatMessage = null;
+    if (newRows.length > 0) {
+      const totalAfter = existingRows.length + newRows.length;
+      const lines = newRows.map(
+        (row, idx) => `${idx + 1}. ${row.name} — ${row.subjects}`,
+      );
+      const summaryText = `Confirmed teacher list (+${newRows.length} saved, ${totalAfter} total):\n${lines.join("\n")}`;
+
+      const statements = [
+        env.DB.prepare(
+          "INSERT OR IGNORE INTO interviews (id, created_at) VALUES (?, ?)",
+        ).bind(interviewId, createdAt),
+        ...newRows.map((row, index) =>
+          env.DB.prepare(
+            "INSERT INTO teacher_list_entries (interview_id, submission_id, position, teacher_name, subjects, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(interview_id, teacher_name, subjects) DO NOTHING",
+          ).bind(
+            interviewId,
+            submissionId,
+            index,
+            row.name,
+            row.subjects,
+            createdAt,
+          ),
+        ),
+        env.DB.prepare(
+          "INSERT INTO messages (interview_id, client_msg_id, role, text, choices_json, created_at) VALUES (?, ?, 'user', ?, '[]', ?) ON CONFLICT(interview_id, client_msg_id) DO NOTHING",
+        ).bind(interviewId, clientMsgId, summaryText, createdAt),
+      ];
+
+      await env.DB.batch(statements);
+      chatMessage = {
+        clientMsgId,
+        role: "user",
+        text: summaryText,
+        createdAt,
+        saved: true,
+      };
+    }
+
+    const countRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS total FROM teacher_list_entries WHERE interview_id = ?",
+    )
+      .bind(interviewId)
+      .first();
+
+    const totalSavedCount = Number(countRow?.total ?? existingRows.length + newRows.length);
+
+    return jsonResponse({
+      addedCount: newRows.length,
+      skippedDuplicates,
+      totalSavedCount,
+      addedRows: newRows,
+      chatMessage,
+    });
+  } catch {
+    return jsonResponse(
+      {
+        error:
+          "Could not save the teacher list to the local D1 database. Your edits are still on screen—please tap Confirm & save to retry.",
+      },
+      500,
+    );
+  }
 }
 
 /**
@@ -380,128 +836,30 @@ async function handleChatRequest(request, env) {
     return jsonResponse({ savedMessageIds });
   }
 
-  const apiKey =
-    typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
-  if (!apiKey || apiKey === "your_gemini_api_key_here") {
-    return jsonResponse(
-      {
-        error:
-          "GEMINI_API_KEY is missing. Add your key to .dev.vars and restart the local server.",
-        savedMessageIds,
-      },
-      500,
-    );
-  }
-
-  const model =
-    typeof env.GEMINI_MODEL === "string" ? env.GEMINI_MODEL.trim() : "";
-  if (!model) {
-    return jsonResponse(
-      {
-        error: "GEMINI_MODEL is not configured in wrangler.jsonc.",
-        savedMessageIds,
-      },
-      500,
-    );
-  }
-
   const contents = buildGeminiContents(messages);
 
-  const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const geminiResult = await callGemini(env, {
+    system_instruction: {
+      parts: [
+        { text: interviewerPrompt },
+        { text: STRUCTURED_OUTPUT_INSTRUCTIONS },
+      ],
+    },
+    contents,
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: RESPONSE_SCHEMA,
+    },
+  });
 
-  let geminiResponse;
-  try {
-    geminiResponse = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify({
-        system_instruction: {
-          parts: [
-            { text: interviewerPrompt },
-            { text: STRUCTURED_OUTPUT_INSTRUCTIONS },
-          ],
-        },
-        contents,
-        generationConfig: {
-          responseMimeType: "application/json",
-          responseSchema: RESPONSE_SCHEMA,
-        },
-      }),
-      signal: controller.signal,
-    });
-  } catch (err) {
-    const isTimeout = err?.name === "AbortError";
+  if (!geminiResult.ok) {
     return jsonResponse(
-      {
-        error: isTimeout
-          ? "The Gemini AI request timed out. Please try again."
-          : "Could not reach the Gemini AI service. Check your internet connection and try again.",
-        savedMessageIds,
-      },
-      isTimeout ? 504 : 502,
-    );
-  } finally {
-    clearTimeout(timeoutId);
-  }
-
-  let data = null;
-  try {
-    data = await geminiResponse.json();
-  } catch {
-    data = null;
-  }
-
-  if (!geminiResponse.ok) {
-    const status = geminiResponse.status >= 400 && geminiResponse.status < 500
-      ? geminiResponse.status
-      : 502;
-    return jsonResponse(
-      {
-        error: formatGeminiHttpError(geminiResponse.status, data, model),
-        savedMessageIds,
-      },
-      status,
+      { error: geminiResult.error, savedMessageIds },
+      geminiResult.status,
     );
   }
 
-  const blockReason = data?.promptFeedback?.blockReason;
-  if (blockReason) {
-    return jsonResponse(
-      {
-        error: `The message was blocked by Gemini safety filters (${blockReason}).`,
-        savedMessageIds,
-      },
-      422,
-    );
-  }
-
-  const candidate = data?.candidates?.[0];
-  const parts = Array.isArray(candidate?.content?.parts)
-    ? candidate.content.parts
-    : [];
-  const rawReply = parts
-    .filter((part) => typeof part?.text === "string")
-    .map((part) => part.text)
-    .join("")
-    .trim();
-
-  if (!rawReply) {
-    const finishReason = candidate?.finishReason || "EMPTY";
-    return jsonResponse(
-      {
-        error: `Gemini returned an empty reply (${finishReason}). Please try again.`,
-        savedMessageIds,
-      },
-      502,
-    );
-  }
-
-  const structured = parseStructuredGeminiReply(rawReply);
+  const structured = parseStructuredGeminiReply(geminiResult.rawText);
   if (structured.error) {
     return jsonResponse(
       { error: structured.error, savedMessageIds },
@@ -555,6 +913,14 @@ export default {
 
     if (url.pathname === "/api/chat") {
       return handleChatRequest(request, env);
+    }
+
+    if (url.pathname === "/api/teacher-list/extract") {
+      return handleTeacherListExtract(request, env);
+    }
+
+    if (url.pathname === "/api/teacher-list/save") {
+      return handleTeacherListSave(request, env);
     }
 
     if (url.pathname.startsWith("/api/")) {

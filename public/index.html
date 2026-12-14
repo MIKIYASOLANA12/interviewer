@@ -73,6 +73,18 @@
         ></div>
       </main>
 
+      <div id="teacher-status-banner" class="status-banner" role="status" hidden>
+        <p id="teacher-status-text" class="status-text"></p>
+        <button
+          id="dismiss-status-btn"
+          class="btn btn-ghost btn-compact"
+          type="button"
+          aria-label="Dismiss status"
+        >
+          Dismiss
+        </button>
+      </div>
+
       <div id="error-banner" class="error-banner" role="alert" hidden>
         <div class="error-body">
           <strong class="error-title">Could not reach the AI interviewer</strong>
@@ -94,6 +106,16 @@
       </div>
 
       <form id="chat-form" class="composer" hidden>
+        <div class="composer-tools">
+          <button
+            id="teacher-photo-btn"
+            class="btn btn-secondary btn-compact teacher-trigger-btn"
+            type="button"
+          >
+            Teacher list photo
+          </button>
+          <span id="teacher-saved-badge" class="teacher-saved-badge" hidden></span>
+        </div>
         <label class="sr-only" for="message-input">Your reply</label>
         <div class="composer-row">
           <textarea
@@ -111,6 +133,131 @@
           Press Enter to send, Shift+Enter for a new line
         </p>
       </form>
+    </div>
+
+    <div
+      id="teacher-modal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="teacher-modal-title"
+      hidden
+    >
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="teacher-modal-title">Teacher List Photo</h2>
+          <button
+            id="teacher-close-btn"
+            class="btn btn-ghost btn-compact"
+            type="button"
+            aria-label="Close"
+          >
+            Close
+          </button>
+        </div>
+
+        <input
+          id="teacher-camera-input"
+          type="file"
+          accept="image/*"
+          capture="environment"
+          hidden
+        />
+        <input
+          id="teacher-file-input"
+          type="file"
+          accept="image/*"
+          hidden
+        />
+
+        <div id="teacher-step-reminder" class="modal-body" hidden>
+          <div class="privacy-callout">
+            <strong>Before taking or choosing a photo, please cover:</strong>
+            <ul>
+              <li>Phone numbers</li>
+              <li>ID numbers</li>
+              <li>Anything about students</li>
+            </ul>
+            <p>Only teacher names and subjects should be visible. Choose one photo at a time.</p>
+          </div>
+          <p id="teacher-reminder-saved" class="teacher-count-note" hidden></p>
+          <div class="modal-actions">
+            <button id="teacher-take-btn" class="btn btn-primary" type="button">
+              Take photo
+            </button>
+            <button id="teacher-choose-btn" class="btn btn-secondary" type="button">
+              Choose photo
+            </button>
+            <button id="teacher-reminder-cancel-btn" class="btn btn-ghost" type="button">
+              Cancel
+            </button>
+          </div>
+        </div>
+
+        <div id="teacher-step-reading" class="modal-body" hidden>
+          <div class="reading-status">
+            <div class="typing-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <p>Resizing photo and reading teacher names and subjects...</p>
+          </div>
+          <p class="teacher-privacy-note">
+            The photo is not saved anywhere—only the names and subjects you confirm will be saved.
+          </p>
+        </div>
+
+        <div id="teacher-step-error" class="modal-body" hidden>
+          <div class="modal-error-box" role="alert">
+            <strong>Could not read the teacher list</strong>
+            <p id="teacher-extract-error"></p>
+          </div>
+          <div class="modal-actions">
+            <button id="teacher-extract-retry-btn" class="btn btn-primary" type="button" hidden>
+              Retry
+            </button>
+            <button id="teacher-another-photo-btn" class="btn btn-secondary" type="button">
+              Choose another photo
+            </button>
+            <button id="teacher-manual-btn" class="btn btn-secondary" type="button">
+              Type rows manually
+            </button>
+            <button id="teacher-error-cancel-btn" class="btn btn-ghost" type="button">
+              Cancel
+            </button>
+          </div>
+        </div>
+
+        <div id="teacher-step-review" class="modal-body" hidden>
+          <p class="review-intro">
+            Check and fix the list below. Nothing is saved until you tap
+            <strong>Confirm &amp; save</strong>.
+          </p>
+          <p id="teacher-review-saved" class="teacher-count-note" hidden></p>
+          <p id="teacher-extract-notes" class="teacher-notes-banner" hidden></p>
+          <p id="teacher-unreadable-tip" class="teacher-warn-banner" hidden>
+            Highlighted rows contain <code>[unreadable]</code>. Fix them if you know them, or remove unreadable rows.
+          </p>
+
+          <div id="teacher-rows-list" class="teacher-rows-list"></div>
+
+          <button id="teacher-add-row-btn" class="btn btn-secondary btn-compact" type="button">
+            + Add row
+          </button>
+
+          <div id="teacher-save-error" class="modal-error-box" role="alert" hidden>
+            <p id="teacher-save-error-text"></p>
+          </div>
+
+          <div class="modal-actions modal-actions-split">
+            <button id="teacher-discard-btn" class="btn btn-secondary" type="button">
+              Discard
+            </button>
+            <button id="teacher-confirm-save-btn" class="btn btn-primary" type="button">
+              Confirm &amp; save
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <script type="module" src="/app.js"></script>

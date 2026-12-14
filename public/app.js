@@ -1,6 +1,7 @@
 const STORAGE_MESSAGES_KEY = "akaki_interview_messages_v1";
 const STORAGE_INTERVIEW_ID_KEY = "akaki_interview_id_v1";
 const STORAGE_DRAFT_KEY = "akaki_interview_draft_v1";
+const STORAGE_TEACHER_COUNT_KEY = "akaki_interview_teacher_count_v1";
 const MAX_REGULAR_CHOICES = 3;
 
 const elements = {
@@ -14,10 +15,41 @@ const elements = {
   confirmResetBar: document.getElementById("confirm-reset-bar"),
   confirmResetCancel: document.getElementById("confirm-reset-cancel"),
   confirmResetYes: document.getElementById("confirm-reset-yes"),
+  teacherStatusBanner: document.getElementById("teacher-status-banner"),
+  teacherStatusText: document.getElementById("teacher-status-text"),
+  dismissStatusBtn: document.getElementById("dismiss-status-btn"),
   errorBanner: document.getElementById("error-banner"),
   errorMessage: document.getElementById("error-message"),
   retryBtn: document.getElementById("retry-btn"),
   dismissErrorBtn: document.getElementById("dismiss-error-btn"),
+  teacherPhotoBtn: document.getElementById("teacher-photo-btn"),
+  teacherSavedBadge: document.getElementById("teacher-saved-badge"),
+  teacherModal: document.getElementById("teacher-modal"),
+  teacherCloseBtn: document.getElementById("teacher-close-btn"),
+  teacherCameraInput: document.getElementById("teacher-camera-input"),
+  teacherFileInput: document.getElementById("teacher-file-input"),
+  teacherStepReminder: document.getElementById("teacher-step-reminder"),
+  teacherReminderSaved: document.getElementById("teacher-reminder-saved"),
+  teacherTakeBtn: document.getElementById("teacher-take-btn"),
+  teacherChooseBtn: document.getElementById("teacher-choose-btn"),
+  teacherReminderCancelBtn: document.getElementById("teacher-reminder-cancel-btn"),
+  teacherStepReading: document.getElementById("teacher-step-reading"),
+  teacherStepError: document.getElementById("teacher-step-error"),
+  teacherExtractError: document.getElementById("teacher-extract-error"),
+  teacherExtractRetryBtn: document.getElementById("teacher-extract-retry-btn"),
+  teacherAnotherPhotoBtn: document.getElementById("teacher-another-photo-btn"),
+  teacherManualBtn: document.getElementById("teacher-manual-btn"),
+  teacherErrorCancelBtn: document.getElementById("teacher-error-cancel-btn"),
+  teacherStepReview: document.getElementById("teacher-step-review"),
+  teacherReviewSaved: document.getElementById("teacher-review-saved"),
+  teacherExtractNotes: document.getElementById("teacher-extract-notes"),
+  teacherUnreadableTip: document.getElementById("teacher-unreadable-tip"),
+  teacherRowsList: document.getElementById("teacher-rows-list"),
+  teacherAddRowBtn: document.getElementById("teacher-add-row-btn"),
+  teacherSaveError: document.getElementById("teacher-save-error"),
+  teacherSaveErrorText: document.getElementById("teacher-save-error-text"),
+  teacherDiscardBtn: document.getElementById("teacher-discard-btn"),
+  teacherConfirmSaveBtn: document.getElementById("teacher-confirm-save-btn"),
 };
 
 function generateId() {
@@ -33,6 +65,32 @@ function generateId() {
     }
   }
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function saveTeacherCount(count) {
+  try {
+    if (!count) {
+      window.localStorage.removeItem(STORAGE_TEACHER_COUNT_KEY);
+    } else {
+      window.localStorage.setItem(STORAGE_TEACHER_COUNT_KEY, String(count));
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function loadTeacherCount(hadMissingInterviewId) {
+  if (hadMissingInterviewId) {
+    saveTeacherCount(0);
+    return 0;
+  }
+  try {
+    const raw = window.localStorage.getItem(STORAGE_TEACHER_COUNT_KEY);
+    const parsed = Number.parseInt(raw || "0", 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function saveInterviewId(interviewId) {
@@ -113,6 +171,7 @@ function loadInitialSession() {
   return {
     interviewId,
     messages,
+    teacherSavedCount: loadTeacherCount(hadMissingInterviewId),
     needsLegacyBackfill:
       messages.length > 0 &&
       (hadMissingInterviewId || messages.some((msg) => !msg.saved && msg.role === "model")),
@@ -124,10 +183,25 @@ const initialSession = loadInitialSession();
 const state = {
   interviewId: initialSession.interviewId,
   messages: initialSession.messages,
+  teacherSavedCount: initialSession.teacherSavedCount,
   needsLegacyBackfill: initialSession.needsLegacyBackfill,
   isLoading: false,
   isWaitingForAi: false,
   lastError: null,
+  teacherStatus: null,
+  teacherModal: {
+    open: false,
+    step: "reminder",
+    pendingPhoto: null,
+    extractError: "",
+    notes: "",
+    rows: [],
+    submissionId: "",
+    clientMsgId: "",
+    createdAt: "",
+    saveError: "",
+    isSaving: false,
+  },
 };
 
 /**
@@ -447,6 +521,23 @@ function render() {
   elements.newInterviewBtn.disabled = state.isLoading;
   elements.confirmResetYes.disabled = state.isLoading;
   elements.retryBtn.disabled = state.isLoading;
+  elements.teacherPhotoBtn.disabled = state.isLoading;
+
+  if (state.teacherSavedCount > 0) {
+    elements.teacherSavedBadge.textContent = `${state.teacherSavedCount} saved`;
+    elements.teacherSavedBadge.hidden = false;
+  } else {
+    elements.teacherSavedBadge.textContent = "";
+    elements.teacherSavedBadge.hidden = true;
+  }
+
+  if (state.teacherStatus) {
+    elements.teacherStatusText.textContent = state.teacherStatus;
+    elements.teacherStatusBanner.hidden = false;
+  } else {
+    elements.teacherStatusText.textContent = "";
+    elements.teacherStatusBanner.hidden = true;
+  }
 
   if (state.lastError) {
     elements.errorMessage.textContent = state.lastError;
@@ -456,8 +547,145 @@ function render() {
     elements.errorBanner.hidden = true;
   }
 
+  renderTeacherModal();
+
   if (showChatArea) {
     scrollMessagesToBottom();
+  }
+}
+
+function hasUnreadableMarker(value) {
+  return /\[unreadable\]/i.test(value || "");
+}
+
+function renderTeacherRows() {
+  const modal = state.teacherModal;
+  elements.teacherRowsList.replaceChildren();
+
+  let hasUnreadable = false;
+
+  modal.rows.forEach((row, index) => {
+    const rowIsUnreadable =
+      hasUnreadableMarker(row.name) || hasUnreadableMarker(row.subjects);
+    if (rowIsUnreadable) {
+      hasUnreadable = true;
+    }
+
+    const card = document.createElement("div");
+    card.className = rowIsUnreadable
+      ? "teacher-row-card has-unreadable"
+      : "teacher-row-card";
+
+    const nameField = document.createElement("div");
+    nameField.className = "teacher-field";
+    const nameId = `teacher-name-${index}`;
+    const nameLabel = document.createElement("label");
+    nameLabel.setAttribute("for", nameId);
+    nameLabel.textContent = `Teacher #${index + 1}`;
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.id = nameId;
+    nameInput.value = row.name;
+    nameInput.placeholder = "Teacher name";
+    nameInput.disabled = modal.isSaving;
+    nameInput.addEventListener("input", (event) => {
+      row.name = event.target.value;
+      updateRowUnreadableState(card, row);
+    });
+    nameField.append(nameLabel, nameInput);
+
+    const subjField = document.createElement("div");
+    subjField.className = "teacher-field";
+    const subjId = `teacher-subj-${index}`;
+    const subjLabel = document.createElement("label");
+    subjLabel.setAttribute("for", subjId);
+    subjLabel.textContent = "Subjects";
+    const subjInput = document.createElement("input");
+    subjInput.type = "text";
+    subjInput.id = subjId;
+    subjInput.value = row.subjects;
+    subjInput.placeholder = "Subjects taught";
+    subjInput.disabled = modal.isSaving;
+    subjInput.addEventListener("input", (event) => {
+      row.subjects = event.target.value;
+      updateRowUnreadableState(card, row);
+    });
+    subjField.append(subjLabel, subjInput);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn btn-secondary btn-compact teacher-remove-btn";
+    removeBtn.textContent = "Remove";
+    removeBtn.disabled = modal.isSaving;
+    removeBtn.addEventListener("click", () => {
+      modal.rows.splice(index, 1);
+      modal.saveError = "";
+      renderTeacherModal();
+    });
+
+    card.append(nameField, subjField, removeBtn);
+    elements.teacherRowsList.appendChild(card);
+  });
+
+  elements.teacherUnreadableTip.hidden = !hasUnreadable;
+}
+
+function updateRowUnreadableState(card, row) {
+  const rowUnreadable =
+    hasUnreadableMarker(row.name) || hasUnreadableMarker(row.subjects);
+  card.classList.toggle("has-unreadable", rowUnreadable);
+  const anyUnreadable = state.teacherModal.rows.some(
+    (item) => hasUnreadableMarker(item.name) || hasUnreadableMarker(item.subjects),
+  );
+  elements.teacherUnreadableTip.hidden = !anyUnreadable;
+}
+
+function renderTeacherModal() {
+  const modal = state.teacherModal;
+  elements.teacherModal.hidden = !modal.open;
+  if (!modal.open) {
+    return;
+  }
+
+  elements.teacherStepReminder.hidden = modal.step !== "reminder";
+  elements.teacherStepReading.hidden = modal.step !== "reading";
+  elements.teacherStepError.hidden = modal.step !== "error";
+  elements.teacherStepReview.hidden = modal.step !== "review";
+
+  const isBusy = modal.step === "reading" || modal.isSaving;
+  elements.teacherCloseBtn.disabled = isBusy;
+
+  const savedSummary =
+    state.teacherSavedCount > 0
+      ? `Already saved in this interview: ${state.teacherSavedCount} teacher(s). New rows will be added and exact duplicates skipped.`
+      : "";
+
+  elements.teacherReminderSaved.textContent = savedSummary;
+  elements.teacherReminderSaved.hidden = !savedSummary;
+
+  elements.teacherReviewSaved.textContent = savedSummary;
+  elements.teacherReviewSaved.hidden = !savedSummary;
+
+  if (modal.step === "error") {
+    elements.teacherExtractError.textContent = modal.extractError;
+    elements.teacherExtractRetryBtn.hidden = !modal.pendingPhoto;
+  }
+
+  if (modal.step === "review") {
+    elements.teacherExtractNotes.textContent = modal.notes;
+    elements.teacherExtractNotes.hidden = !modal.notes;
+
+    elements.teacherSaveErrorText.textContent = modal.saveError;
+    elements.teacherSaveError.hidden = !modal.saveError;
+
+    elements.teacherAddRowBtn.disabled = modal.isSaving;
+    elements.teacherDiscardBtn.disabled = modal.isSaving;
+    elements.teacherConfirmSaveBtn.disabled = modal.isSaving;
+    elements.teacherConfirmSaveBtn.textContent = modal.isSaving
+      ? "Saving..."
+      : "Confirm & save";
+
+    renderTeacherRows();
   }
 }
 
@@ -637,17 +865,385 @@ function confirmResetInterview() {
   if (state.isLoading) {
     return;
   }
+  closeTeacherModal();
   state.interviewId = generateId();
   saveInterviewId(state.interviewId);
   state.messages = [];
+  state.teacherSavedCount = 0;
+  saveTeacherCount(0);
   state.needsLegacyBackfill = false;
   state.lastError = null;
+  state.teacherStatus = null;
   saveMessages([]);
   elements.messageInput.value = "";
   saveDraft("");
   resizeTextarea();
   elements.confirmResetBar.hidden = true;
   render();
+}
+
+function openTeacherReminder() {
+  if (state.isLoading) {
+    return;
+  }
+  state.teacherModal = {
+    open: true,
+    step: "reminder",
+    pendingPhoto: null,
+    extractError: "",
+    notes: "",
+    rows: [],
+    submissionId: "",
+    clientMsgId: "",
+    createdAt: "",
+    saveError: "",
+    isSaving: false,
+  };
+  elements.confirmResetBar.hidden = true;
+  renderTeacherModal();
+}
+
+function closeTeacherModal() {
+  if (state.teacherModal.step === "reading" || state.teacherModal.isSaving) {
+    return;
+  }
+  elements.teacherCameraInput.value = "";
+  elements.teacherFileInput.value = "";
+  state.teacherModal = {
+    open: false,
+    step: "reminder",
+    pendingPhoto: null,
+    extractError: "",
+    notes: "",
+    rows: [],
+    submissionId: "",
+    clientMsgId: "",
+    createdAt: "",
+    saveError: "",
+    isSaving: false,
+  };
+  renderTeacherModal();
+}
+
+/**
+ * Resize the selected image in the browser before uploading (max 1600px, JPEG 0.85).
+ */
+async function resizeImageForUpload(file) {
+  const isImageType =
+    (file.type && file.type.startsWith("image/")) ||
+    /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(file.name || "");
+  if (!isImageType) {
+    throw new Error("Please select one image file (JPEG, PNG, or WebP).");
+  }
+
+  let bitmap = null;
+  let objectUrl = "";
+
+  try {
+    let source;
+    let width;
+    let height;
+
+    if (typeof window.createImageBitmap === "function") {
+      bitmap = await window.createImageBitmap(file);
+      source = bitmap;
+      width = bitmap.width;
+      height = bitmap.height;
+    } else {
+      objectUrl = URL.createObjectURL(file);
+      const img = await new Promise((resolve, reject) => {
+        const imageEl = new Image();
+        imageEl.onload = () => resolve(imageEl);
+        imageEl.onerror = () =>
+          reject(new Error("This photo could not be read in your browser."));
+        imageEl.src = objectUrl;
+      });
+      source = img;
+      width = img.naturalWidth;
+      height = img.naturalHeight;
+    }
+
+    if (!width || !height) {
+      throw new Error("This photo could not be read.");
+    }
+
+    const encodeAtSize = async (maxDim, quality) => {
+      const scale = Math.min(1, maxDim / Math.max(width, height));
+      const targetWidth = Math.max(1, Math.round(width * scale));
+      const targetHeight = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        throw new Error("Your browser could not process this photo.");
+      }
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, targetWidth, targetHeight);
+      ctx.drawImage(source, 0, 0, targetWidth, targetHeight);
+
+      const blob = await new Promise((resolve) =>
+        canvas.toBlob(resolve, "image/jpeg", quality),
+      );
+      if (!blob) {
+        throw new Error("Your browser could not compress this photo.");
+      }
+      return blob;
+    };
+
+    let blob = await encodeAtSize(1600, 0.85);
+    if (blob.size > 3_500_000) {
+      blob = await encodeAtSize(1200, 0.75);
+    }
+
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () =>
+        reject(new Error("Could not read the resized photo."));
+      reader.readAsDataURL(blob);
+    });
+
+    const commaIndex = dataUrl.indexOf(",");
+    const imageBase64 = commaIndex >= 0 ? dataUrl.slice(commaIndex + 1) : dataUrl;
+    if (!imageBase64) {
+      throw new Error("Could not encode the resized photo.");
+    }
+
+    return { imageBase64, mimeType: "image/jpeg" };
+  } catch (err) {
+    throw new Error(
+      err?.message ||
+        "This photo could not be read. Try taking another photo or choosing a JPEG/PNG image.",
+    );
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") {
+      bitmap.close();
+    }
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
+async function runTeacherPhotoExtraction() {
+  const photo = state.teacherModal.pendingPhoto;
+  if (!photo) {
+    return;
+  }
+
+  state.teacherModal.step = "reading";
+  state.teacherModal.extractError = "";
+  renderTeacherModal();
+
+  try {
+    const response = await fetch("/api/teacher-list/extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        imageBase64: photo.imageBase64,
+        mimeType: photo.mimeType,
+      }),
+    });
+
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+
+    if (!response.ok) {
+      const serverMsg =
+        typeof data?.error === "string" && data.error.trim()
+          ? data.error.trim()
+          : `Server returned HTTP ${response.status}.`;
+      throw new Error(serverMsg);
+    }
+
+    const rows = Array.isArray(data?.rows)
+      ? data.rows.map((row) => ({
+          name: typeof row?.name === "string" ? row.name : "",
+          subjects: typeof row?.subjects === "string" ? row.subjects : "",
+        }))
+      : [];
+
+    const notes = typeof data?.notes === "string" ? data.notes.trim() : "";
+
+    if (rows.length === 0) {
+      state.teacherModal.step = "error";
+      state.teacherModal.extractError = notes
+        ? `${notes} Try taking a clearer photo, tap Retry, or type rows manually.`
+        : "No readable teacher names or subjects were found in this photo. Try taking a clearer photo, tap Retry, or type rows manually.";
+      renderTeacherModal();
+      return;
+    }
+
+    // Photo bytes are discarded immediately once extraction succeeds.
+    state.teacherModal.pendingPhoto = null;
+    state.teacherModal.step = "review";
+    state.teacherModal.notes = notes;
+    state.teacherModal.rows = rows;
+    state.teacherModal.submissionId = generateId();
+    state.teacherModal.clientMsgId = generateId();
+    state.teacherModal.createdAt = new Date().toISOString();
+    state.teacherModal.saveError = "";
+    renderTeacherModal();
+  } catch (err) {
+    const isNetworkError =
+      err instanceof TypeError && /fetch|network/i.test(err.message);
+    state.teacherModal.step = "error";
+    state.teacherModal.extractError = isNetworkError
+      ? "Cannot reach the local server while reading the photo. Check your connection and tap Retry."
+      : err?.message || "Could not read the teacher list photo. Tap Retry to try again.";
+    renderTeacherModal();
+  }
+}
+
+async function handleTeacherFileInputChange(event) {
+  const input = event.target;
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (!file) {
+    return;
+  }
+
+  state.teacherModal.step = "reading";
+  state.teacherModal.extractError = "";
+  state.teacherModal.pendingPhoto = null;
+  renderTeacherModal();
+
+  try {
+    const resized = await resizeImageForUpload(file);
+    state.teacherModal.pendingPhoto = resized;
+    await runTeacherPhotoExtraction();
+  } catch (err) {
+    state.teacherModal.pendingPhoto = null;
+    state.teacherModal.step = "error";
+    state.teacherModal.extractError =
+      err?.message ||
+      "This photo could not be read. Try taking another photo or choosing a JPEG/PNG file.";
+    renderTeacherModal();
+  }
+}
+
+function openManualTeacherEntry() {
+  state.teacherModal.pendingPhoto = null;
+  state.teacherModal.step = "review";
+  state.teacherModal.notes = "";
+  state.teacherModal.rows = [{ name: "", subjects: "" }];
+  state.teacherModal.submissionId = generateId();
+  state.teacherModal.clientMsgId = generateId();
+  state.teacherModal.createdAt = new Date().toISOString();
+  state.teacherModal.saveError = "";
+  renderTeacherModal();
+}
+
+async function handleConfirmSaveTeacherList() {
+  const modal = state.teacherModal;
+  if (modal.isSaving) {
+    return;
+  }
+
+  const nonEmptyRows = [];
+  for (let i = 0; i < modal.rows.length; i++) {
+    const name = (modal.rows[i].name || "").trim();
+    const subjects = (modal.rows[i].subjects || "").trim();
+    if (!name && !subjects) {
+      continue;
+    }
+    if (!name || !subjects) {
+      modal.saveError = `Row #${i + 1} needs both a teacher name and subjects (or remove the row).`;
+      renderTeacherModal();
+      return;
+    }
+    nonEmptyRows.push({ name, subjects });
+  }
+
+  if (nonEmptyRows.length === 0) {
+    modal.saveError =
+      "Add at least one teacher row with both a name and subjects, or tap Discard.";
+    renderTeacherModal();
+    return;
+  }
+
+  modal.isSaving = true;
+  modal.saveError = "";
+  renderTeacherModal();
+
+  try {
+    const response = await fetch("/api/teacher-list/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        interviewId: state.interviewId,
+        submissionId: modal.submissionId || generateId(),
+        clientMsgId: modal.clientMsgId || generateId(),
+        createdAt: modal.createdAt || new Date().toISOString(),
+        rows: nonEmptyRows,
+      }),
+    });
+
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+
+    if (!response.ok) {
+      const serverMsg =
+        typeof data?.error === "string" && data.error.trim()
+          ? data.error.trim()
+          : `Server returned HTTP ${response.status}.`;
+      throw new Error(serverMsg);
+    }
+
+    const totalSaved = Number(data?.totalSavedCount ?? state.teacherSavedCount);
+    const addedCount = Number(data?.addedCount ?? 0);
+    const skippedDuplicates = Number(data?.skippedDuplicates ?? 0);
+
+    state.teacherSavedCount = totalSaved;
+    saveTeacherCount(totalSaved);
+
+    modal.isSaving = false;
+    modal.open = false;
+    modal.pendingPhoto = null;
+    modal.rows = [];
+
+    if (addedCount === 0) {
+      state.teacherStatus = `All ${skippedDuplicates} row(s) were already saved (duplicates skipped). Total saved: ${totalSaved}.`;
+      render();
+      return;
+    }
+
+    state.teacherStatus =
+      skippedDuplicates > 0
+        ? `Added ${addedCount} teacher(s) (${skippedDuplicates} exact duplicate(s) skipped). Total saved: ${totalSaved}.`
+        : `Saved ${addedCount} teacher(s). Total saved: ${totalSaved}.`;
+
+    if (data?.chatMessage) {
+      state.messages.push({
+        role: "user",
+        text: data.chatMessage.text,
+        clientMsgId: data.chatMessage.clientMsgId,
+        createdAt: data.chatMessage.createdAt,
+        saved: true,
+      });
+      saveMessages(state.messages);
+      await requestAssistantReply({ saveOnly: false });
+    } else {
+      render();
+    }
+  } catch (err) {
+    const isNetworkError =
+      err instanceof TypeError && /fetch|network/i.test(err.message);
+    modal.isSaving = false;
+    modal.saveError = isNetworkError
+      ? "Cannot reach the local server to save the teacher list. Your edits are kept—tap Confirm & save to retry."
+      : err?.message || "Could not save the teacher list. Tap Confirm & save to retry.";
+    renderTeacherModal();
+  }
 }
 
 async function init() {
@@ -661,6 +1257,61 @@ async function init() {
     state.lastError = null;
     render();
   });
+  elements.dismissStatusBtn.addEventListener("click", () => {
+    state.teacherStatus = null;
+    render();
+  });
+
+  elements.teacherPhotoBtn.addEventListener("click", openTeacherReminder);
+  elements.teacherCloseBtn.addEventListener("click", closeTeacherModal);
+  elements.teacherReminderCancelBtn.addEventListener("click", closeTeacherModal);
+  elements.teacherErrorCancelBtn.addEventListener("click", closeTeacherModal);
+  elements.teacherDiscardBtn.addEventListener("click", closeTeacherModal);
+
+  elements.teacherTakeBtn.addEventListener("click", () => {
+    elements.teacherCameraInput.click();
+  });
+  elements.teacherChooseBtn.addEventListener("click", () => {
+    elements.teacherFileInput.click();
+  });
+  elements.teacherAnotherPhotoBtn.addEventListener("click", () => {
+    state.teacherModal.pendingPhoto = null;
+    state.teacherModal.step = "reminder";
+    state.teacherModal.extractError = "";
+    renderTeacherModal();
+  });
+  elements.teacherExtractRetryBtn.addEventListener(
+    "click",
+    runTeacherPhotoExtraction,
+  );
+  elements.teacherManualBtn.addEventListener("click", openManualTeacherEntry);
+
+  elements.teacherCameraInput.addEventListener(
+    "change",
+    handleTeacherFileInputChange,
+  );
+  elements.teacherFileInput.addEventListener(
+    "change",
+    handleTeacherFileInputChange,
+  );
+
+  elements.teacherAddRowBtn.addEventListener("click", () => {
+    if (state.teacherModal.isSaving) {
+      return;
+    }
+    state.teacherModal.rows.push({ name: "", subjects: "" });
+    state.teacherModal.saveError = "";
+    renderTeacherModal();
+    const lastIndex = state.teacherModal.rows.length - 1;
+    const newInput = document.getElementById(`teacher-name-${lastIndex}`);
+    if (newInput) {
+      newInput.focus();
+    }
+  });
+  elements.teacherConfirmSaveBtn.addEventListener(
+    "click",
+    handleConfirmSaveTeacherList,
+  );
 
   elements.newInterviewBtn.addEventListener("click", openResetConfirmation);
   elements.confirmResetCancel.addEventListener("click", closeResetConfirmation);
@@ -691,8 +1342,12 @@ async function init() {
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !elements.confirmResetBar.hidden) {
-      closeResetConfirmation();
+    if (event.key === "Escape") {
+      if (state.teacherModal.open) {
+        closeTeacherModal();
+      } else if (!elements.confirmResetBar.hidden) {
+        closeResetConfirmation();
+      }
     }
   });
 
